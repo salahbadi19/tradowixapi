@@ -26,7 +26,6 @@ first real session.
 """
 from __future__ import annotations
 
-import getpass
 import json
 import os
 import random
@@ -52,7 +51,7 @@ except ImportError:
     sys.exit(1)
 
 APP_NAME = "TradoWix Terminal"
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.2.1"
 
 # ════════════════════════ Platform constants (mined from official code) ════════════════════════
 BASE_URL = "https://tradowix.com"
@@ -1378,13 +1377,13 @@ class TradoWixApp:
 
     def do_login(self) -> bool:
         print(f"{C.BOLD}— Log in to your TradoWix account —{C.RESET}")
-        print(f"{C.DIM}(password is hidden while typing — a demo account is enough){C.RESET}\n")
+        print(f"{C.DIM}(password is visible while typing — a demo account is enough){C.RESET}\n")
 
         def ask_manual() -> tuple[str, str]:
             email = input("Email: ").strip()
             if not email:
                 return "", ""
-            password = getpass.getpass("Password: ")
+            password = input("Password: ")
             return email, password
 
         # saved credentials? one Enter logs straight in
