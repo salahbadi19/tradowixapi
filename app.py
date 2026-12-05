@@ -2,26 +2,27 @@
 # -*- coding: utf-8 -*-
 """
 ╔══════════════════════════════════════════════════════════════════════╗
-║  TradoWix Terminal — عميل تداول احترافي لمنصة TradoWix في الطرفية     ║
-║  TradoWix unofficial terminal client (reverse-engineered)          ║
+║  TradoWix Terminal — professional terminal trading client            ║
+║  TradoWix unofficial terminal client (reverse-engineered)            ║
 ╠══════════════════════════════════════════════════════════════════════╣
-║  البروتوكول مطابق حرفياً لسلوك المنصة (مفكك من كود المنصة نفسها):    ║
+║  Protocol matches the platform's real behavior (mined from its code):║
 ║   • REST  : POST /api/auth/login {email,password,twoFactorCode}     ║
-║             ← {success, sessionToken, user, ...} + كوكي جلسة       ║
+║             ← {success, sessionToken, user, ...} + session cookie    ║
 ║   • WS    : wss://api.tradowix.com/ws                               ║
-║             ← authRequired → {"type":"authenticate","token":...}    ║
-║             → authenticated → subscribe(topics) → بث الأسعار      ║
-║   • طلبات WS تحمل requestId بصيغة req-<وقت>-<عشوائي> (مثل المتصفح)  ║
+║             ← authRequired → {"type":"authenticate","token":...}     ║
+║             → authenticated → subscribe(topics) → price stream       ║
+║   • WS requests carry requestId as req-<epoch>-<random> (like browser)║
 ╚══════════════════════════════════════════════════════════════════════╝
 
-التشغيل:
+Run:
     pip install requests websocket-client
     python app.py
 
-ملاحظة مهمة: طبقة "الاكتشاف الذاتي" (ProtocolProbe) تجرّب صيغ الرسائل
-المرشحة للعمليات غير الموثقة (الشموع/الأصول/الصفقات) بالترتيب، تعتمد
-الصيغة التي يقبله السيرفر، وتسجل كل الرسائل في tradowix_traffic.jsonl
-حتى يمكن ضبط أي صيغة فوراً بعد أول جلسة حقيقية.
+Important note: the "self-discovery" layer (ProtocolProbe) tries candidate
+message formats for the undocumented operations (candles/assets/trades) in
+order, adopts the format the server accepts, and logs every message to
+tradowix_traffic.jsonl so any format can be tuned immediately after the
+first real session.
 """
 from __future__ import annotations
 
@@ -41,23 +42,23 @@ from typing import Any, Callable, Optional
 try:
     import requests
 except ImportError:
-    print("المكتبة requests غير مثبتة — نفّذ:  pip install requests")
+    print("The 'requests' library is not installed — run:  pip install requests")
     sys.exit(1)
 
 try:
     import websocket  # websocket-client
 except ImportError:
-    print("المكتبة websocket-client غير مثبتة — نفّذ:  pip install websocket-client")
+    print("The 'websocket-client' library is not installed — run:  pip install websocket-client")
     sys.exit(1)
 
 APP_NAME = "TradoWix Terminal"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.2.0"
 
-# ════════════════════════ ثوابت المنصة (مستخرجة من الكود الرسمي) ════════════════════════
+# ════════════════════════ Platform constants (mined from official code) ════════════════════════
 BASE_URL = "https://tradowix.com"
-API_BASE = "https://tradowix.com"          # REST يعمل على النطاق الرئيسي مع كوكي الجلسة
-WS_URL = "wss://api.tradowix.com/ws"        # سيرفر البيانات الحية (مصادقة إلزامية)
-ADMIN_WS_URL = "wss://api.tradowix.com/ws/admin"  # القناة الإدارية (لا نستخدمها)
+API_BASE = "https://tradowix.com"          # REST runs on the main domain with the session cookie
+WS_URL = "wss://api.tradowix.com/ws"        # live-data server (authentication required)
+ADMIN_WS_URL = "wss://api.tradowix.com/ws/admin"  # admin channel (not used)
 
 EP_LOGIN = "/api/auth/login"
 EP_ME = "/api/auth/me"
@@ -65,20 +66,21 @@ EP_BALANCE = "/api/user/balance"
 EP_DEMO_SET = "/api/user/demo/set"
 EP_DEMO_RESET = "/api/user/demo/reset"
 
-# الإطارات الزمنية المدعومة (دقائق لكل شمعة)
+# Supported timeframes (minutes per candle)
 TIMEFRAMES: dict[str, int] = {
     "S5": 5 / 60, "S15": 15 / 60, "S30": 30 / 60,
     "M1": 1, "M2": 2, "M5": 5, "M15": 15, "M30": 30,
     "H1": 60, "H4": 240, "D1": 1440,
 }
 
-# مدد انتهاء الصفقات الشائعة في منصات الخيارات الثنائية (ثوانٍ)
+# Common binary-options trade expiry durations (seconds)
 DURATIONS: list[int] = [30, 60, 120, 300, 600, 900, 1800, 3600, 14400, 86400]
 
 TRAFFIC_LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tradowix_traffic.jsonl")
 PROFILE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".tradowix_profile.json")
+CREDENTIALS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".tradowix_credentials.json")
 
-# أصول شائعة (من الكود المفكك — للعرض الافتراضي عند تعذر الجلب الحي)
+# Common assets (from the decompiled code — default display when live fetch fails)
 FALLBACK_ASSETS = [
     "EURUSD-OTC", "GBPUSD-OTC", "AUDUSD-OTC", "NZDUSD-OTC", "USDCAD-OTC", "USDCHF-OTC",
     "EURGBP-OTC", "EURAUD-OTC", "GBPAUD-OTC", "AUDNZD-OTC", "AUDCAD-OTC", "NZDCAD-OTC",
@@ -88,7 +90,7 @@ FALLBACK_ASSETS = [
 ]
 
 
-# ════════════════════════ ألوان الطرفية ════════════════════════
+# ════════════════════════ Terminal colors ════════════════════════
 class C:
     RESET = "\033[0m"
     BOLD = "\033[1m"
@@ -128,10 +130,10 @@ def now_str() -> str:
 
 
 def ts_to_str(ts: float) -> str:
-    """حوّل طابع زمني (ثوانٍ أو ميلي ثانية) إلى نص."""
+    """Convert a timestamp (seconds or milliseconds) to a readable string."""
     if ts is None:
         return "?"
-    if ts > 1e12:          # ميلي ثانية
+    if ts > 1e12:          # milliseconds
         ts = ts / 1000.0
     try:
         return datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
@@ -146,9 +148,9 @@ def input_default(prompt: str, default: str = "") -> str:
 
 
 def choose_from_list(title: str, options: list[str], start: int = 1) -> Optional[str]:
-    """عرض قائمة للاختيار (يفضل الطباعة الحرفية ثم الإدخال الحر)."""
+    """Show a selection list (free typing preferred, numbers optional)."""
     print(f"\n{C.CYAN}{title}{C.RESET}")
-    print(f"{C.DIM}اكتب الرقم أو الاسم مباشرة (مثال: EURUSD-OTC أو M5) — فراغ للإلغاء{C.RESET}")
+    print(f"{C.DIM}Type the number or the name directly (e.g. EURUSD-OTC or M5) — empty to cancel{C.RESET}")
     raw = input("> ").strip()
     if not raw:
         return None
@@ -156,17 +158,17 @@ def choose_from_list(title: str, options: list[str], start: int = 1) -> Optional
         idx = int(raw) - start
         if 0 <= idx < len(options):
             return options[idx]
-        print(f"{C.RED}رقم خارج النطاق{C.RESET}")
+        print(f"{C.RED}Number out of range{C.RESET}")
         return None
-    # مطابقة حرة (غير حساسة لحالة الأحرف)
+    # free matching (case-insensitive)
     rl = raw.lower()
     for o in options:
         if o.lower() == rl:
             return o
-    for o in options:  # مطابقة جزئية
+    for o in options:  # partial match
         if rl in o.lower():
             return o
-    return raw  # نمرر القيمة كما هي — السيرفر هو الحكم
+    return raw  # pass the value through — the server is the judge
 
 
 def confirm(prompt: str, default_yes: bool = False) -> bool:
@@ -174,12 +176,39 @@ def confirm(prompt: str, default_yes: bool = False) -> bool:
     val = input(f"{prompt} {C.DIM}[{tip}]{C.RESET}: ").strip().lower()
     if not val:
         return default_yes
-    return val in ("y", "yes", "نعم", "ن", "ا")
+    return val in ("y", "yes")
 
 
-# ════════════════════════ مسجل الحركة الكاملة ════════════════════════
+# ════════════════════════ Saved login credentials ════════════════════════
+def load_credentials() -> Optional[dict]:
+    """Load the saved login credentials {email, password} (if present)."""
+    try:
+        with open(CREDENTIALS_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict) and data.get("email") and data.get("password"):
+            return {"email": str(data["email"]), "password": str(data["password"])}
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def save_credentials(email: str, password: str) -> bool:
+    """Save the login credentials locally for next time (owner-only permissions)."""
+    try:
+        with open(CREDENTIALS_PATH, "w", encoding="utf-8") as f:
+            json.dump({"email": email, "password": password}, f, ensure_ascii=False, indent=1)
+        try:
+            os.chmod(CREDENTIALS_PATH, 0o600)   # owner-only on POSIX
+        except OSError:
+            pass
+        return True
+    except OSError:
+        return False
+
+
+# ════════════════════════ Full traffic recorder ════════════════════════
 class TrafficRecorder:
-    """يسجّل كل رسالة WS (كما تفعل أدوات المطوّر في المتصفح) في JSONL."""
+    """Logs every WS message (like browser devtools) into JSONL."""
 
     def __init__(self, path: str = TRAFFIC_LOG, enabled: bool = True):
         self.path = path
@@ -200,13 +229,13 @@ class TrafficRecorder:
             pass
 
 
-# ════════════════════════ عميل REST (المصادقة والرصيد) ════════════════════════
+# ════════════════════════ REST client (auth + balance) ════════════════════════
 class TradoWixAuth:
-    """تسجيل الدخول عبر REST والحصول على جلسة (توكن WS + كوكي للطلبات).
+    """REST login and session acquisition (WS token + cookie for requests).
 
-    الحزمة في المتصفح: apiClient.post("/api/auth/login", {email, password, twoFactorCode})
-    الرد: {success, sessionToken, user, requiresEmailVerification, requiresTwoFactor, oauthOnly}
-    كل طلبات REST اللاحقة تستخدم كوكي الجلسة (credentials: include).
+    Browser packet: apiClient.post("/api/auth/login", {email, password, twoFactorCode})
+    Response: {success, sessionToken, user, requiresEmailVerification, requiresTwoFactor, oauthOnly}
+    All later REST requests use the session cookie (credentials: include).
     """
 
     def __init__(self, recorder: TrafficRecorder):
@@ -224,12 +253,12 @@ class TradoWixAuth:
         self.email: Optional[str] = None
         self.password: Optional[str] = None
 
-    # ── الدخول ──
+    # ── login ──
     def login(self, email: str, password: str, two_factor: Optional[str] = None,
               interactive_2fa: Optional[Callable[[], str]] = None) -> bool:
-        """يسجّل الدخول. يعيد True عند نجاح الجلسة. يدعم إدخال رمز 2FA عند الطلب."""
+        """Log in. Returns True on success. Supports entering a 2FA code on demand."""
         self.email, self.password = email, password
-        for attempt in range(2):  # محاولتان: الأولى قد تطلب 2FA
+        for attempt in range(2):  # two tries: the first may ask for 2FA
             body = {"email": email, "password": password}
             if two_factor:
                 body["twoFactorCode"] = two_factor
@@ -238,49 +267,50 @@ class TradoWixAuth:
             if not ok:
                 return False
             if not data.get("success"):
-                # حالات معروفة من الرد الفعلي للمنصة
+                # known cases from the platform's actual response
                 if data.get("requiresTwoFactor"):
                     if interactive_2fa is None or attempt == 1:
-                        print(f"{C.RED}الحساب محمي بتحقق خطوتين (2FA) ولا يمكن إكماله هنا.{C.RESET}")
+                        print(f"{C.RED}Account is protected by 2FA and the code could not be provided.{C.RESET}")
                         return False
                     two_factor = interactive_2fa()
                     if not two_factor:
                         return False
                     continue
                 if data.get("requiresEmailVerification"):
-                    print(f"{C.RED}البريد غير موثّق. افتح المتصفح وفعّل الحساب من رسالة التفعيل ثم أعد المحاولة.{C.RESET}")
-                    if confirm("إرسال رسالة تفعيل جديدة الآن؟"):
+                    print(f"{C.RED}Email not verified. Open the browser, activate the account from the "
+                          f"verification email, then try again.{C.RESET}")
+                    if confirm("Send a new verification email now?"):
                         self._post_json("/api/auth/resend-verification", {"email": email})
                     return False
                 if data.get("oauthOnly"):
-                    print(f"{C.RED}هذا الحساب مرتبط بدخول Google فقط — لا يمكن الدخول بكلمة سر.{C.RESET}")
+                    print(f"{C.RED}This account uses Google sign-in only — password login is not possible.{C.RESET}")
                     return False
-                print(f"{C.RED}فشل الدخول: {data.get('message', 'سبب غير معروف')}{C.RESET}")
+                print(f"{C.RED}Login failed: {data.get('message', 'unknown reason')}{C.RESET}")
                 return False
-            # نجاح
+            # success
             self.session_token = data.get("sessionToken")
             self.user = data.get("user") or {}
-            print(f"{C.GREEN}✓ تم تسجيل الدخول: {self.user.get('displayName') or email}{C.RESET}")
+            print(f"{C.GREEN}✓ Logged in: {self.user.get('displayName') or email}{C.RESET}")
             if self.user:
                 created = self.user.get("createdAt")
                 if created:
-                    print(f"{C.DIM}  الحساب منشأ في: {created}{C.RESET}")
+                    print(f"{C.DIM}  Account created: {created}{C.RESET}")
             return bool(self.session_token)
         return False
 
-    # ── الطلبات ──
+    # ── requests ──
     def _post_json(self, path: str, body: Any) -> tuple[bool, dict]:
         try:
             r = self.http.post(API_BASE + path, json=body, timeout=20)
             try:
                 data = r.json()
             except ValueError:
-                data = {"success": False, "message": f"رد غير JSON ({r.status_code})"}
+                data = {"success": False, "message": f"non-JSON response ({r.status_code})"}
             if r.status_code >= 500:
-                return False, {"success": False, "message": f"خطأ سيرفر {r.status_code}"}
+                return False, {"success": False, "message": f"server error {r.status_code}"}
             return True, data
         except requests.RequestException as e:
-            return False, {"success": False, "message": f"خطأ شبكة: {e}"}
+            return False, {"success": False, "message": f"network error: {e}"}
 
     def _get_json(self, path: str) -> tuple[bool, dict]:
         try:
@@ -288,12 +318,12 @@ class TradoWixAuth:
             try:
                 data = r.json()
             except ValueError:
-                data = {"success": False, "message": f"رد غير JSON ({r.status_code})"}
+                data = {"success": False, "message": f"non-JSON response ({r.status_code})"}
             return (r.status_code < 400), data
         except requests.RequestException as e:
-            return False, {"success": False, "message": f"خطأ شبكة: {e}"}
+            return False, {"success": False, "message": f"network error: {e}"}
 
-    # ── واجهات معروفة ──
+    # ── known endpoints ──
     def me(self) -> dict:
         ok, data = self._get_json(EP_ME)
         return data if ok else {}
@@ -311,7 +341,7 @@ class TradoWixAuth:
         return data if ok else {}
 
 
-# ════════════════════════ عميل WebSocket ════════════════════════
+# ════════════════════════ WebSocket client ════════════════════════
 @dataclass
 class PendingRequest:
     future: threading.Event = field(default_factory=threading.Event)
@@ -320,21 +350,23 @@ class PendingRequest:
 
 
 class TradoWixWS:
-    """عميل wss://api.tradowix.com/ws — مطابق حرفياً لخط أنابيب onmessage المفكك:
+    """wss://api.tradowix.com/ws client — mirrors the decompiled onmessage pipeline:
 
-    1) الاتصال → السيرفر يرسل {"type":"authRequired",...}
-    2) نرسل   {"type":"authenticate","token":<sessionToken>} (نفس الرسالة بالضبط)
-    3) السيرفر → {"type":"authenticated",...}  ← رسالة النجاح (ليست "ready"!)
-       ثم نعيد إرسال الاشتراكات وندفع طابور الرسائل (resubscribeHandlers + flushMessageQueue)
-    4) خطأ قبل المصادقة → إعادة محاولة authenticate حتى 3 مرات كل 2s ثم reconnect
-       (نفس authErrorRetryCount في المتصفح)
-    5) "Invalid or expired session" → انتهاء الجلسة: قطع بلا إعادة اتصال + expireSession
-       (نفس سلوك المتصفح حرفياً)
-    6) ping دوري (pong بلا requestId = نبض) + timeSync لفرق ساعة السيرفر
-    7) إعادة اتصال بتراجع أُسّي مع jitter (scheduleReconnect)
-    ملاحظة: المتصفح يرسل أيضاً {"type":"sessionSync","state":<سياق مختوم>} كل 60s
-    بعد النجاح — السياق مختوم ببصمة جهاز (module 591610) لا يمكن تزويره من بايثون،
-    وهو يُرسل بعد authenticated لذا لا يعيق المصادقة؛ أوقفناه لتجنب إرسال حالة ملفقة.
+    1) connect → server sends {"type":"authRequired",...}
+    2) we send {"type":"authenticate","token":<sessionToken>} (the exact same message)
+    3) server → {"type":"authenticated",...}  ← the success message (not "ready"!)
+       then we re-send subscriptions and flush the message queue
+       (resubscribeHandlers + flushMessageQueue)
+    4) error before authentication → retry authenticate up to 3 times every 2s then reconnect
+       (same authErrorRetryCount as the browser)
+    5) "Invalid or expired session" → session expired: disconnect without reconnect + expireSession
+       (exactly the browser behavior)
+    6) periodic ping (pong without requestId = heartbeat) + timeSync for server clock offset
+    7) reconnect with exponential backoff and jitter (scheduleReconnect)
+    Note: the browser also sends {"type":"sessionSync","state":<sealed context>} every 60s
+    after success — the context is sealed with a device fingerprint (module 591610) that
+    cannot be forged from Python; it is sent after "authenticated" so it does not block
+    authentication. We skip it to avoid sending a fabricated state.
     """
 
     def __init__(self, token: str, recorder: TrafficRecorder,
@@ -350,15 +382,15 @@ class TradoWixWS:
         self.on_ready_cb = on_ready
         self.on_status_cb = on_status
         self.on_session_expired_cb = on_session_expired
-        self.user_agent = user_agent   # نفس UA لكل من REST و WS — الجلسة مربوطة به
-        self.cookie_header = cookie_header  # كوكيز الجلسة تُرسل في مصافحة WS كالمتصفح
+        self.user_agent = user_agent   # same UA for REST and WS — the session is tied to it
+        self.cookie_header = cookie_header  # session cookies sent in the WS handshake like the browser
         self.ws: Optional[websocket.WebSocketApp] = None
         self.connected = threading.Event()
         self.authenticated = threading.Event()
         self.closed_by_user = False
         self.session_expired = False
 
-        self._subscribed_topics: list[str] = []       # نفس سلوك subscribedTopics في المتصفح
+        self._subscribed_topics: list[str] = []       # same as subscribedTopics in the browser
         self._handlers: dict[str, list[Callable[[dict], None]]] = {}
         self._pending: dict[str, PendingRequest] = {}
         self._pending_lock = threading.Lock()
@@ -366,15 +398,15 @@ class TradoWixWS:
         self._send_lock = threading.Lock()
         self._ping_thread: Optional[threading.Thread] = None
         self._recv_thread: Optional[threading.Thread] = None
-        self._auth_error_retries = 0                  # مثل authErrorRetryCount (حد 3)
-        self._message_queue: list[dict] = []           # مثل messageQueue (حد 200)
+        self._auth_error_retries = 0                  # like authErrorRetryCount (max 3)
+        self._message_queue: list[dict] = []           # like messageQueue (max 200)
 
-        # قياسات مفيدة
-        self.server_offset_ms = 0.0    # فرق ساعة السيرفر عن ساعتنا
+        # useful metrics
+        self.server_offset_ms = 0.0    # server clock offset vs ours
         self.last_pong = 0.0
         self.messages_in = 0
 
-    # ── التشغيل ──
+    # ── run ──
     def run_forever(self, threaded: bool = True):
         self.closed_by_user = False
         if threaded:
@@ -388,8 +420,8 @@ class TradoWixWS:
         backoff = 1.0
         while not self.closed_by_user:
             if self.session_expired:
-                # نفس سلوك المتصفح: انتهاء الجلسة لا يعاد بعده الاتصال تلقائياً
-                self._status("انتهت الجلسة — أعد تسجيل الدخول (خيار L من القائمة)")
+                # same as the browser: no auto-reconnect after session expiry
+                self._status("session expired — please log in again (option L in the menu)")
                 break
             try:
                 self._status("connecting")
@@ -408,9 +440,9 @@ class TradoWixWS:
                 self.ws.run_forever(ping_interval=25, ping_timeout=10)
                 if self.closed_by_user or self.session_expired:
                     break
-                self._status(f"disconnected — إعادة اتصال بعد {backoff:.0f}s")
+                self._status(f"disconnected — reconnecting in {backoff:.0f}s")
             except Exception as e:  # noqa: BLE001
-                self._status(f"خطأ اتصال: {e}")
+                self._status(f"connection error: {e}")
             time.sleep(backoff)
             backoff = min(backoff * 1.7, 30.0)
 
@@ -422,7 +454,7 @@ class TradoWixWS:
         except Exception:
             pass
 
-    # ── أحداث ──
+    # ── events ──
     def _status(self, s: str):
         if self.on_status_cb:
             try:
@@ -432,52 +464,52 @@ class TradoWixWS:
 
     def _on_open(self, _ws):
         self.connected.set()
-        self._status("متصل — بانتظار المصادقة")
-        # المتصفح يبدأ نبضاً — نبدأ خيط ping خاصاً بنا
+        self._status("connected — awaiting authentication")
+        # the browser starts a heartbeat — we start our own ping thread
         if not self._ping_thread or not self._ping_thread.is_alive():
             self._ping_thread = threading.Thread(target=self._ping_loop, daemon=True)
             self._ping_thread.start()
 
     def _on_error(self, _ws, err):
-        self._status(f"خطأ: {err}")
+        self._status(f"error: {err}")
 
     def _on_close(self, _ws, code, reason):
         self.connected.clear()
         self.authenticated.clear()
-        self._fail_all_pending(f"أُغلق الاتصال (code={code})")
-        self._status(f"انقطع الاتصال {code} {reason or ''}")
+        self._fail_all_pending(f"connection closed (code={code})")
+        self._status(f"connection lost {code} {reason or ''}")
 
-    # ── الاستلام والتوجيه ──
+    # ── receive & dispatch ──
     def _on_message(self, _ws, raw: str):
         self.messages_in += 1
         try:
             msg = json.loads(raw)
         except ValueError:
-            self.recorder.log("in", {"raw": raw[:400], "parse": "غير JSON"})
+            self.recorder.log("in", {"raw": raw[:400], "parse": "not JSON"})
             return
         self.recorder.log("in", msg)
         mtype = msg.get("type", "")
 
-        # معالجة الحالات المعروفة من الكود المفكك
+        # handle the known cases from the decompiled code
         if mtype == "pong":
             self.last_pong = time.time()
             return
         if mtype == "authRequired":
             self._send_immediate({"type": "authenticate", "token": self.token})
             return
-        # مزامنة الساعة: حدّث الفرق إن وُجد timestamp ثم أكمل المعالجة (لا تبتلع الرسالة)
+        # clock sync: update the offset if a timestamp exists, then keep processing
         ts = msg.get("timestamp")
         if isinstance(ts, (int, float)):
             self.server_offset_ms = ts - time.time() * 1000
         if mtype == "timeSync":
             return
-        # ✦ رسالة نجاح المصادقة الفعلية هي "authenticated" (من الكود المفكك:
+        # ✦ the real auth-success message is "authenticated" (from the decompiled code:
         #   "authenticated"===i.type → _isAuthenticated=true + resubscribe + flush)
-        #   نُبقي "ready" كمرادف احتياطي.
+        #   we keep "ready" as a fallback synonym.
         if mtype in ("authenticated", "ready"):
             if not self.authenticated.is_set():
                 self.authenticated.set()
-                self._status("مصادَق ✓ (authenticated)")
+                self._status("authenticated ✓")
                 self._resubscribe()
                 self._flush_message_queue()
                 if self.on_ready_cb:
@@ -498,26 +530,27 @@ class TradoWixWS:
                     pr.error = err_text or json.dumps(msg, ensure_ascii=False)
                     pr.future.set()
                     return
-            # من الكود المفكك: invalid/expired session ⇒ expireSession + قطع نهائي
+            # from the decompiled code: invalid/expired session ⇒ expireSession + final disconnect
             low = err_text.lower()
             if ("invalid or expired session" in low or "session not found" in low
                     or "session expired" in low):
                 self._expire_session()
                 return
-            # خطأ قبل اكتمال المصادقة ⇒ أعد authenticate (حتى 3 مرات كل 2s ثم reconnect)
+            # error before authentication completes ⇒ retry authenticate (up to 3 times
+            # every 2s, then reconnect)
             if not self.authenticated.is_set() and not self.session_expired:
                 if self._auth_error_retries < 3:
                     self._auth_error_retries += 1
-                    self._status(f"خطأ مصادقة ({self._auth_error_retries}/3) — "
-                                 f"إعادة المحاولة بعد 2s: {err_text}")
+                    self._status(f"auth error ({self._auth_error_retries}/3) — "
+                                 f"retrying in 2s: {err_text}")
                     threading.Timer(2.0, self._reauthenticate).start()
                 return
-            # خطأ غير مرتبط بطلب — اعرضه ولا تكرره
-            self._status(f"خطأ من السيرفر: {data.get('error', data)}")
+            # error not tied to a request — show it once
+            self._status(f"server error: {data.get('error', data)}")
             self._emit("error", msg)
             return
 
-        # رد على طلب يحمل requestId؟ (tradeFailed = رفض صفقة = فشل الطلب)
+        # reply to a requestId request? (tradeFailed = trade rejected = request failure)
         rid = msg.get("requestId")
         if rid:
             with self._pending_lock:
@@ -526,7 +559,7 @@ class TradoWixWS:
                 if mtype == "tradeFailed":
                     data = msg.get("data") or {}
                     pr.error = str(data.get("Error") or data.get("error") or
-                                   "فشل تنفيذ الصفقة")
+                                   "trade execution failed")
                 else:
                     pr.response = msg
                 pr.future.set()
@@ -547,7 +580,7 @@ class TradoWixWS:
             except Exception:
                 pass
 
-    # ── الإرسال ──
+    # ── send ──
     def _send_immediate(self, msg: dict) -> bool:
         self.recorder.log("out", msg)
         if not (self.ws and self.connected.is_set()):
@@ -560,12 +593,12 @@ class TradoWixWS:
             return False
 
     def send(self, msg: dict) -> bool:
-        """طابور قبل المصادقة وإرسال فوري بعدها — مثل messageQueue/flushMessageQueue."""
+        """Queue before authentication, send immediately after — like messageQueue/flushMessageQueue."""
         if not self.authenticated.is_set():
             if len(self._message_queue) >= 200:
-                self._message_queue.pop(0)     # حد المتصفح نفسه
+                self._message_queue.pop(0)     # the same limit as the browser
             self._message_queue.append(msg)
-            return True                        # صُفّ — سيُرسل بعد المصادقة
+            return True                        # queued — will be sent after auth
         return self._send_immediate(msg)
 
     def _flush_message_queue(self):
@@ -574,18 +607,18 @@ class TradoWixWS:
             self._send_immediate(m)
 
     def _reauthenticate(self):
-        """إعادة إرسال authenticate (نفس نمط authErrorRetryTimer في المتصفح)."""
+        """Re-send authenticate (same pattern as authErrorRetryTimer in the browser)."""
         if self.session_expired or self.closed_by_user:
             return
         if self.ws and self.connected.is_set() and not self.authenticated.is_set():
             self._send_immediate({"type": "authenticate", "token": self.token})
 
     def _expire_session(self):
-        """انتهت الجلسة: قطع نهائي بلا إعادة اتصال (نفس سلوك onmessage المفكك)."""
+        """Session expired: final disconnect without reconnect (same as the decompiled onmessage)."""
         self.session_expired = True
         self.authenticated.clear()
-        self._fail_all_pending("انتهت الجلسة (Invalid or expired session)")
-        self._status("انتهت صلاحية الجلسة — أعد تسجيل الدخول")
+        self._fail_all_pending("session expired (Invalid or expired session)")
+        self._status("session expired — please log in again")
         if self.on_session_expired_cb:
             try:
                 self.on_session_expired_cb()
@@ -598,7 +631,7 @@ class TradoWixWS:
             pass
 
     def subscribe(self, topics: list[str]):
-        """نفس استدعاء المتصفح: sendMessage({type:"subscribe", topics:[...]})"""
+        """Same call as the browser: sendMessage({type:"subscribe", topics:[...]})"""
         for t in topics:
             if t not in self._subscribed_topics:
                 self._subscribed_topics.append(t)
@@ -613,9 +646,10 @@ class TradoWixWS:
             self._send_immediate({"type": "subscribe", "topics": list(self._subscribed_topics)})
 
     def _ping_loop(self):
-        """نبض كل 20ث + مراقب جمود: إن انقطعت pong أكثر من 90ث والقناة "متصلة"
-        فالوصلة ميتة فعلياً — نغلقها قسراً لتدخل دورة إعادة الاتصال
-        (نفس مبدأ handlePongMissed→forceReconnect في كود المنصة — القناة لا تنام)."""
+        """Heartbeat every 20s + staleness watchdog: if no pong for more than 90s while
+        "connected", the link is actually dead — force-close it so the reconnect loop
+        kicks in (same principle as handlePongMissed→forceReconnect in the platform code
+        — the channel never sleeps)."""
         while not self.closed_by_user:
             time.sleep(20)
             if self.closed_by_user:
@@ -624,7 +658,7 @@ class TradoWixWS:
                 continue
             stale_for = time.time() - (self.last_pong or 0)
             if self.last_pong and stale_for > 90 and not self.session_expired:
-                self._status(f"لا pong منذ {stale_for:.0f}s — إعادة اتصال قسرية")
+                self._status(f"no pong for {stale_for:.0f}s — forcing reconnect")
                 try:
                     self.ws.close()
                 except Exception:
@@ -632,16 +666,17 @@ class TradoWixWS:
             else:
                 self._send_immediate({"type": "ping"})
 
-    # ── الطلبات بمُعرّف (نمط sendRequest في المتصفح) ──
+    # ── id-based requests (sendRequest pattern from the browser) ──
     def request(self, msg: dict, timeout: float = 10.0) -> tuple[Optional[dict], Optional[str]]:
-        """أرسل رسالة طلب مع requestId فريد وانتظر الرد (أو الخطأ).
+        """Send a request message with a unique requestId and wait for the reply (or error).
 
-        نفس نمط المتصفح: req-<وقت>-<عشوائي>، مهلة 10 ثوانٍ، حد 100 طلب معلّق.
-        الرفض عند نوع "error" أو "tradeFailed" (نفس شرط onmessage المفكك).
+        Same pattern as the browser: req-<epoch>-<random>, 10s timeout, max 100 pending
+        requests. Failure on type "error" or "tradeFailed" (same condition as the
+        decompiled onmessage).
         """
         with self._pending_lock:
             if len(self._pending) >= 100:
-                return None, "تجاوز حد الطلبات المعلّقة (100)"
+                return None, "pending request limit exceeded (100)"
             self._req_counter += 1
             rid = f"req-{int(time.time() * 1000)}-{random.randint(1000, 9999)}"
             msg = dict(msg)
@@ -650,19 +685,19 @@ class TradoWixWS:
             self._pending[rid] = pr
         ok = self._send_immediate(msg)
         if not ok and not self.authenticated.is_set():
-            # صُفّ الرسالة (مع requestId) — تُرسل فور المصادقة ويرد عليها السيرفر
+            # queue the message (with requestId) — sent as soon as auth completes
             if len(self._message_queue) >= 200:
                 self._message_queue.pop(0)
             self._message_queue.append(msg)
         elif not ok:
             with self._pending_lock:
                 self._pending.pop(rid, None)
-            return None, "الإرسال فشل — لا يوجد اتصال"
+            return None, "send failed — no connection"
         if not pr.future.wait(timeout):
             with self._pending_lock:
                 self._pending.pop(rid, None)
-            # رد دفع بلا requestId؟ البحث في الوارد موجود في ProtocolProbe
-            return None, f"انتهت المهلة ({timeout:.0f}s) بلا رد"
+            # push reply without requestId? ProtocolProbe searches incoming messages
+            return None, f"timed out ({timeout:.0f}s) with no reply"
         return pr.response, pr.error
 
     def _fail_all_pending(self, reason: str):
@@ -674,11 +709,11 @@ class TradoWixWS:
             pr.future.set()
 
 
-# ════════════════════════ طبقة اكتشاف صيغ التداول ════════════════════════
+# ════════════════════════ Trading protocol format-discovery layer ════════════════════════
 class CandleData:
-    """شمعة موحّدة بغض النظر عن صيغة السيرفر."""
+    """Unified candle regardless of the server's format."""
     def __init__(self, ts, o, h, l, c, v=None):
-        self.ts = float(ts)          # ميلي ثانية أو ثوانٍ — يُوحّد عند الإنشاء
+        self.ts = float(ts)          # ms or s — normalized at creation
         if self.ts > 1e12:
             self.ts /= 1000.0
         self.o, self.h, self.l, self.c = float(o), float(h), float(l), float(c)
@@ -689,9 +724,9 @@ class CandleData:
 
 
 def extract_candles(payload: Any) -> list[CandleData]:
-    """ابحث في أي بنية JSON عن مصفوفة شموع (تتعرف على الأشكال الشائعة).
+    """Search any JSON structure for a candle array (recognizes the common shapes).
 
-    تعمل على: [[ts,o,h,l,c,v],...] أو [{t/time/timestamp,o/open,h/high,l/low,c/close},...]
+    Works on: [[ts,o,h,l,c,v],...] or [{t/time/timestamp,o/open,h/high,l/low,c/close},...]
     """
     def is_num(x):
         return isinstance(x, (int, float)) and not isinstance(x, bool)
@@ -700,7 +735,7 @@ def extract_candles(payload: Any) -> list[CandleData]:
         if isinstance(row, (list, tuple)):
             nums = [x for x in row if is_num(x)]
             if len(nums) >= 4 and len(row) <= 8:
-                # غالباً ts أولاً أو آخراً؛ قيم OHLC قريبة نسبياً
+                # usually ts first or last; OHLC values are relatively close
                 vals = nums[1:5] if len(nums) >= 5 else nums
                 hi, lo = max(vals), min(vals)
                 return hi > 0 and (hi - lo) <= hi * 0.5
@@ -720,7 +755,7 @@ def extract_candles(payload: Any) -> list[CandleData]:
                 if len(nums) >= 5:
                     ts, o, h, l, c = nums[0], nums[1], nums[2], nums[3], nums[4]
                     return CandleData(ts, o, h, l, c, nums[5] if len(nums) > 5 else 0)
-                if len(nums) == 4:  # o,h,l,c بدون زمن (نادر)
+                if len(nums) == 4:  # o,h,l,c without time (rare)
                     o, h, l, c = nums
                     return CandleData(0, o, h, l, c)
             if isinstance(row, dict):
@@ -758,7 +793,7 @@ def extract_candles(payload: Any) -> list[CandleData]:
     scan(payload)
     if not buckets:
         return []
-    rows = max(buckets, key=len)  # أكبر مصفوفة شموع مرشحة
+    rows = max(buckets, key=len)  # largest candidate candle array
     out = []
     for r in rows:
         cd = from_row(r)
@@ -769,9 +804,11 @@ def extract_candles(payload: Any) -> list[CandleData]:
 
 
 def extract_closed_trades(payload: Any) -> list[dict]:
-    """استخرج صفقات (مفتوحة/مغلقة) من أي بنية — يبحث عن مصفوفات كائنات صفقات.
+    """Extract trades (open/closed) from any structure — searches for arrays of
+    trade objects.
 
-    يتعرف على الصفقة بوجود رمز أصل + مبلغ، أو ربح/نتيجة — ويوحّد الحقول الشائعة.
+    Recognizes a trade by the presence of an asset symbol + amount, or a
+    profit/result — and normalizes the common fields.
     """
     found: list[dict] = []
 
@@ -822,7 +859,6 @@ def extract_closed_trades(payload: Any) -> list[dict]:
             try:
                 ts = float(ts)
             except ValueError:
-                m = re.search(r"(\d{4})-(\d{2})-(\d{2})", ts)
                 ts = None
         if isinstance(ts, (int, float)):
             if ts > 1e12:
@@ -853,7 +889,7 @@ def extract_closed_trades(payload: Any) -> list[dict]:
                 walk(item)
         elif isinstance(node, dict):
             if looks_trade(node):
-                found.append(node)      # صفقة واحدة داخل الرسالة (dict مباشر)
+                found.append(node)      # a single trade inside the message (direct dict)
                 return
             for v in node.values():
                 if isinstance(v, (list, dict)):
@@ -866,7 +902,8 @@ def extract_closed_trades(payload: Any) -> list[dict]:
 
 
 def extract_assets(payload: Any) -> list[dict]:
-    """استخرج قائمة أصول من أي بنية — يبحث عن كائنات فيها رمز + عائد + حالة."""
+    """Extract an asset list from any structure — looks for objects with
+    symbol + payout + status."""
     found: list[dict] = []
     seen: set[str] = set()
 
@@ -900,14 +937,15 @@ def extract_assets(payload: Any) -> list[dict]:
 
 
 class ProtocolProbe:
-    """يجرّب صيغ الرسائل المرشحة بالترتيب حتى يقبل السيرفر واحدة.
+    """Tries candidate message formats in order until the server accepts one.
 
-    صيغ "المرشحين" مبنية على: أنماط الكود المفكك (كل الطلبات تحمل type و requestId)،
-    وسلوك عائلة المنصات نفسها (Pocket Option/Quotex). أول صيغة يرد عليها السيرفر
-    برسالة ليست "Unknown message type" تُعتمد وتُحفظ في ملف التعريف.
+    The "candidates" are built from: the decompiled code patterns (every request
+    carries type and requestId), and the behavior of the same platform family
+    (Pocket Option/Quotex). The first format the server answers with something
+    other than "Unknown message type" is adopted and saved into the profile.
     """
 
-    # ── الشموع ──
+    # ── candles ──
     CANDLE_MSGS: list[Callable] = [
         lambda sym, tf, count, end: {"type": "getCandles", "data": {
             "symbol": sym, "timeframe": tf, "count": count, "end": int(end)}},
@@ -925,7 +963,7 @@ class ProtocolProbe:
             "symbol": sym, "interval": tf, "count": count, "end": int(end)}},
     ]
 
-    # ── الأصول ──
+    # ── assets ──
     ASSET_MSGS: list[dict] = [
         {"type": "getAssets"},
         {"type": "assets"},
@@ -936,7 +974,7 @@ class ProtocolProbe:
         {"type": "getAssets", "data": {}},
     ]
 
-    # ── الصفقات المغلقة/السجل ──
+    # ── closed trades / history ──
     CLOSED_TRADE_MSGS: list[dict] = [
         {"type": "getTradeHistory"},
         {"type": "tradeHistory"},
@@ -950,7 +988,7 @@ class ProtocolProbe:
         {"type": "getTradeHistory", "data": {"limit": 50}},
     ]
 
-    # ── الصفقات المفتوحة ──
+    # ── open trades ──
     OPEN_TRADE_MSGS: list[dict] = [
         {"type": "getOpenTrades"},
         {"type": "openTrades"},
@@ -959,7 +997,7 @@ class ProtocolProbe:
         {"type": "trades", "data": {"status": "open"}},
     ]
 
-    # ── أزواج قيم الاتجاه (تُجرّب بالترتيب عند رفض السيرفر للقيمة) ──
+    # ── direction value pairs (tried in order when the server rejects the value) ──
     DIRECTION_PAIRS: list[tuple[str, str]] = [
         ("call", "put"),
         ("up", "down"),
@@ -969,8 +1007,8 @@ class ProtocolProbe:
         ("1", "0"),
     ]
 
-    # ── الصفقة: صيغ مرشحة بالحقول العلوية أولاً (رد السيرفر الفعلي أثبت أن
-    #    التحقق يقع على الحقول العلوية: "Missing required fields: symbol, direction, amount")
+    # ── trade: candidates with top-level fields first (the actual server reply proved
+    #    validation happens on top-level fields: "Missing required fields: symbol, direction, amount")
     TRADE_BUILDERS: list[Callable] = [
         lambda s, d, a, dur: {"type": "placeTrade", "symbol": s, "direction": d,
                               "amount": a, "duration": dur, "accountType": "demo"},
@@ -990,7 +1028,7 @@ class ProtocolProbe:
             "accountType": "demo"}},
     ]
 
-    # خريطة قيم للحقول التي قد يطالب بها السيرفر في "Missing required fields"
+    # value map for fields the server may demand in "Missing required fields"
     def _trade_field_values(self, s, d, a, dur) -> dict:
         return {
             "symbol": s, "asset": s, "market": s, "instrument": s, "pair": s,
@@ -1005,20 +1043,20 @@ class ProtocolProbe:
 
     def place_trade(self, symbol: str, is_buy: bool, amount: float,
                     duration: int) -> tuple[Optional[dict], Optional[str], str]:
-        """محرك صفقة تكيّفي: يتعلم من ردود السيرفر نفسها.
+        """Adaptive trade engine: learns from the server's own replies.
 
-        - "Missing required fields: a, b" ⇒ يضيف الحقول المطلوبة فوراً ويعيد المحاولة
-        - "Invalid direction" (أو قيمة اتجاه مرفوضة) ⇒ يبدّل زوج قيم الاتجاه
-        - "Unknown message type" ⇒ يجرّب الصيغة التالية
-        - يثبّت الصيغة الفائزة في ملف التعريف للمرات القادمة
-        يعيد (الرد، الخطأ، ملاحظة الصيغة الفائزة/الرسالة التشخيصية).
+        - "Missing required fields: a, b" ⇒ adds the required fields immediately and retries
+        - "Invalid direction" (or a rejected direction value) ⇒ switches the direction pair
+        - "Unknown message type" ⇒ tries the next format
+        - pins the winning format into the profile for next time
+        Returns (response, error, winning-format note / diagnostic message).
         """
         d_idx_known = self.profile.get("trade_direction_pair", 0)
         t_idx_known = self.profile.get("trade_msg_index")
         t_order = ([t_idx_known] if isinstance(t_idx_known, int)
                    and 0 <= t_idx_known < len(self.TRADE_BUILDERS)
                    else list(range(len(self.TRADE_BUILDERS))))
-        # أزواج الاتجاه: كلها بالترتيب، والمحفوظ أولاً (حتى نتمكن من التدوير عند الرفض)
+        # direction pairs: all of them in order, the saved one first (so we can rotate on rejection)
         d_order = list(range(len(self.DIRECTION_PAIRS)))
         if isinstance(d_idx_known, int) and 0 <= d_idx_known < len(d_order):
             d_order.remove(d_idx_known)
@@ -1030,15 +1068,15 @@ class ProtocolProbe:
                 d_buy, d_sell = self.DIRECTION_PAIRS[d_idx]
                 d = d_buy if is_buy else d_sell
                 msg = self.TRADE_BUILDERS[t_idx](symbol, d, amount, duration)
-                # حتى 4 جولات تكيّف على نفس الصيغة (السيرفر يعلّمنا الحقول واحدة
-                # تلو الأخرى أحياناً)
+                # up to 4 adaptation rounds on the same format (the server sometimes
+                # teaches the fields one by one)
                 for adapt in range(4):
                     resp, err = self.ws.request(msg, timeout=10)
                     note = f"{msg.get('type')} + direction='{d}'"
                     last_note = f"{note}: {err or (resp or {}).get('type')}"
                     if resp is None:
                         if "Unknown message type" in (err or ""):
-                            break                      # الصيغة غير معروفة — التالية
+                            break                      # unknown format — next one
                         return None, f"{note}: {err}", note
                     rerr = str((resp.get("data") or {}).get("error")
                                or (resp.get("data") or {}).get("Error")
@@ -1047,8 +1085,8 @@ class ProtocolProbe:
                         break
                     if resp.get("type") == "error":
                         low = rerr.lower()
-                        # 1) السيرفر يعلّمنا أسماء الحقول الناقصة — أضفها/عاكسها وأعد
-                        #    (نستخرج الأسماء من النص الأصلي للحفاظ على camelCase)
+                        # 1) the server teaches us the missing field names — add/mirror and retry
+                        #    (extract names from the original text to preserve camelCase)
                         m = re.search(r"[Mm]issing (?:required )?fields?:?\s*(.+)", rerr)
                         if m:
                             wanted = re.findall(r"[a-zA-Z_]+", m.group(1))
@@ -1056,7 +1094,8 @@ class ProtocolProbe:
                             added = False
                             data = msg.get("data") if isinstance(msg.get("data"), dict) \
                                 else None
-                            # إن طلب حقولاً موجودة علوياً فالسيرفر يبحث داخل data — أنشئها
+                            # if it demands fields already present at top level, the server
+                            # looks inside data — create it
                             if data is None and any(w in msg for w in wanted):
                                 data = msg["data"] = {}
                             targets = [msg] + ([data] if data is not None else [])
@@ -1067,18 +1106,18 @@ class ProtocolProbe:
                                         target[w] = val
                                         added = True
                                     elif val is None and w in msg and w not in target:
-                                        target[w] = msg[w]     # عاكس القيمة الموجودة
+                                        target[w] = msg[w]     # mirror the existing value
                                         added = True
                             if added:
-                                continue            # جولة تكيّف جديدة بنفس الصيغة
-                        # 2) قيمة اتجاه مرفوضة ⇒ زوج القيم التالي
+                                continue            # new adaptation round, same format
+                        # 2) rejected direction value ⇒ next direction pair
                         if "direction" in low and ("invalid" in low or "must be" in low
                                                     or "not allowed" in low
                                                     or "unknown" in low):
-                            break                  # جرّب زوج اتجاه آخر
-                        # 3) رفض منطقي (رصيد، سوق مغلق…) — أظهره كما هو
+                            break                  # try another direction pair
+                        # 3) logical rejection (balance, market closed…) — show it as is
                         return None, f"{note}: {rerr}", note
-                    # ✦ قُبلت الصفقة — ثبّت الصيغة والقيم
+                    # ✦ trade accepted — pin the format and values
                     self.profile["trade_msg_index"] = t_idx
                     self.profile["trade_direction_pair"] = d_idx
                     self.profile["trade_direction_buy"] = d_buy
@@ -1086,10 +1125,10 @@ class ProtocolProbe:
                     self.profile["trade_msg_shape"] = _shape(resp)
                     self.save_profile()
                     return resp, None, note
-        return None, last_note or "استنفدت كل الصيغ", last_note
+        return None, last_note or "all candidate formats exhausted", last_note
 
 
-    # ── مواضيع الاشتراك المحتملة للسعر اللحظي ──
+    # ── candidate subscription topics for the live price ──
     PRICE_TOPICS: list[Callable] = [
         lambda sym: [f"quotes:{sym}"],
         lambda sym: [f"asset:{sym}"],
@@ -1097,7 +1136,7 @@ class ProtocolProbe:
         lambda sym: [f"ticker:{sym}"],
         lambda sym: [f"symbol:{sym}"],
         lambda sym: [f"candles:{sym}"],
-        lambda sym: ["quotes"],          # بث عام لكل الأسعار
+        lambda sym: ["quotes"],          # broadcast for all prices
         lambda sym: [f"quotes.{sym}"],
     ]
 
@@ -1107,7 +1146,7 @@ class ProtocolProbe:
         self.profile: dict[str, Any] = self._load_profile()
         self._price_topic_hit: dict[str, bool] = {}
         self._last_price_msg: dict[str, Any] = {}
-        # آخر الرسائل الخام (لالتقاط ردود السيرفر التي لا تعيد requestId)
+        # recent raw messages (to catch server replies that don't echo requestId)
         self.recent: list[dict] = []
         self.ws.on("*", self._note_raw)
 
@@ -1117,7 +1156,7 @@ class ProtocolProbe:
             del self.recent[:15]
 
     def _extract_around(self, extractor: Callable[[Any], list]) -> list:
-        """جرّب المستخرج على آخر الرسائل الخام (للردود بدون requestId)."""
+        """Run the extractor over the recent raw messages (for replies without requestId)."""
         for m in reversed(self.recent):
             try:
                 got = extractor(m)
@@ -1127,7 +1166,7 @@ class ProtocolProbe:
                 return got
         return []
 
-    # ── حفظ/تحميل ما اكتُشف ──
+    # ── save/load what was discovered ──
     def _load_profile(self) -> dict[str, Any]:
         try:
             with open(self.profile_path, encoding="utf-8") as f:
@@ -1142,12 +1181,12 @@ class ProtocolProbe:
         except OSError:
             pass
 
-    # ── الشموع ──
+    # ── candles ──
     def fetch_candles(self, symbol: str, timeframe: str, count: int,
                       end_ms: Optional[float] = None) -> tuple[list[CandleData], Optional[str]]:
-        """اجلب شموعاً حتى لحظة end_ms (ميلي ثانية). يعيد (الشموع، ملاحظة)."""
+        """Fetch candles up to end_ms (milliseconds). Returns (candles, note)."""
         end = end_ms if end_ms is not None else time.time() * 1000
-        # إن كنا نعرف الصيغة الفائزة مسبقاً استخدمها فوراً
+        # if the winning format is already known, use it immediately
         known = self.profile.get("candle_msg_index")
         order = ([known] if isinstance(known, int) and 0 <= known < len(self.CANDLE_MSGS)
                  else None)
@@ -1155,13 +1194,14 @@ class ProtocolProbe:
         for idx in indices:
             mk = self.CANDLE_MSGS[idx]
             msg = mk(symbol, timeframe, count, end)
-            self.recent.clear()                      # نلتقط فقط الردود التالية للطلب
+            self.recent.clear()                      # capture only replies after the request
             resp, err = self.ws.request(msg, timeout=10)
-            note = f"الصيغة #{idx + 1} ({msg.get('type')})"
+            note = f"format #{idx + 1} ({msg.get('type')})"
             if resp is None:
                 if "Unknown message type" in (err or ""):
-                    continue  # الصيغة غير موجودة — جرّب التالية
-                # ربما ردّ السيرفر برسالة دفع بلا requestId — ابحث في الوارد حديثاً
+                    continue  # format doesn't exist — try the next one
+                # maybe the server replied with a push message without requestId —
+                # search the recent incoming messages
                 candles = self._extract_around(extract_candles)
                 if candles:
                     self.profile["candle_msg_index"] = idx
@@ -1178,12 +1218,13 @@ class ProtocolProbe:
             self.profile["server_candle_count"] = len(candles)
             self.save_profile()
             if not candles:
-                return [], (f"{note}: قبل السيرفر لكن لم نتعرف على شموع في الرد "
-                            f"(الشكل: {_shape(resp)}). راجع tradowix_traffic.jsonl")
+                return [], (f"{note}: the server accepted the request but no candles were "
+                            f"recognized in the reply (shape: {_shape(resp)}). "
+                            f"Check tradowix_traffic.jsonl")
             return candles, None
-        return [], "استنفدت كل الصيغ المرشحة — راجع سجل الحركة وأرسله للمطابقة"
+        return [], "all candidate formats exhausted — check the traffic log and share it for tuning"
 
-    # ── الأصول ──
+    # ── assets ──
     def fetch_assets(self) -> tuple[list[dict], Optional[str]]:
         known = self.profile.get("asset_msg_index")
         indices = [known] if isinstance(known, int) and 0 <= known < len(self.ASSET_MSGS) \
@@ -1191,7 +1232,7 @@ class ProtocolProbe:
         for idx in indices:
             msg = dict(self.ASSET_MSGS[idx])
             resp, err = self.ws.request(msg, timeout=10)
-            note = f"الصيغة #{idx + 1} ({msg.get('type')})"
+            note = f"format #{idx + 1} ({msg.get('type')})"
             if resp is None:
                 if "Unknown message type" in (err or ""):
                     continue
@@ -1204,12 +1245,12 @@ class ProtocolProbe:
             self.profile["asset_reply_shape"] = _shape(resp)
             self.save_profile()
             if not assets:
-                return [], (f"{note}: قبِل السيرفر الطلب لكن لم نجد أصولاً في الرد "
-                            f"(الشكل: {_shape(resp)})")
+                return [], (f"{note}: the server accepted the request but no assets were "
+                            f"found in the reply (shape: {_shape(resp)})")
             return assets, None
-        return [], "استنفدت صيغ طلب الأصول"
+        return [], "all asset request formats exhausted"
 
-    # ── الصفقات المغلقة/المفتوحة (نفس مبدأ الاكتشاف الذاتي) ──
+    # ── closed/open trades (same self-discovery principle) ──
     def _fetch_trade_list(self, msgs: list[dict], profile_key: str,
                           extractor: Callable[[Any], list]) -> tuple[list[dict], Optional[str]]:
         known = self.profile.get(profile_key)
@@ -1219,7 +1260,7 @@ class ProtocolProbe:
             msg = dict(msgs[idx])
             self.recent.clear()
             resp, err = self.ws.request(msg, timeout=10)
-            note = f"الصيغة #{idx + 1} ({msg.get('type')})"
+            note = f"format #{idx + 1} ({msg.get('type')})"
             if resp is None:
                 if "Unknown message type" in (err or ""):
                     continue
@@ -1237,7 +1278,7 @@ class ProtocolProbe:
             self.profile[f"{profile_key}_shape"] = _shape(resp)
             self.save_profile()
             return rows, None
-        return [], "استنفدت كل الصيغ المرشحة"
+        return [], "all candidate formats exhausted"
 
     def fetch_closed_trades(self) -> tuple[list[dict], Optional[str]]:
         return self._fetch_trade_list(self.CLOSED_TRADE_MSGS, "closed_trades_msg_index",
@@ -1247,21 +1288,22 @@ class ProtocolProbe:
         return self._fetch_trade_list(self.OPEN_TRADE_MSGS, "open_trades_msg_index",
                                       extract_closed_trades)
 
-    # ── السعر اللحظي: اشتراك + التقاط ──
+    # ── live price: subscribe + capture ──
     def watch_price(self, symbol: str, on_update: Callable[[dict], None]) -> list[str]:
-        """اشترك في مواضيع السعر المرشحة، وسجّل آخر رسالة وصلت لكل موضوع."""
+        """Subscribe to the candidate price topics and record the last message per topic."""
         known: Optional[list[str]] = self.profile.get("price_topic", {}).get(symbol)
         if known:
             self.ws.subscribe(known)
             self.ws.on("*", on_update)
             return known
-        # أثناء التجربة نسجّل كل وارد — حتى رسالة واحدة تكشف الموضوع الفعّال
+        # while probing we record every incoming message — a single one reveals the
+        # working topic
         self.ws.on("*", lambda m: self.note_price_message(symbol, m))
         topics: list[str] = []
         for mk in self.PRICE_TOPICS:
             topics = mk(symbol)
             self.ws.subscribe(topics)
-            time.sleep(1.2)          # مهلة قصيرة لعل السيرفر يدفع بيانات
+            time.sleep(1.2)          # short window for the server to push data
             if self._price_topic_hit.get(symbol):
                 self.profile.setdefault("price_topic", {})[symbol] = topics
                 self.save_profile()
@@ -1271,14 +1313,14 @@ class ProtocolProbe:
         return topics
 
     def note_price_message(self, symbol: str, msg: dict):
-        """يسمّي الرسائل التي تحمل سعراً فعلياً — تستدعى من معالج النجمة."""
+        """Marks messages carrying an actual price — called from the star handler."""
         mtype = msg.get("type", "")
         if mtype in ("error", "pong", "timeSync", "authRequired"):
             return
         s = json.dumps(msg, ensure_ascii=False)
         if symbol.lower() not in s.lower():
             return
-        # يكفي وجود قيمة رقمية موجبة تشبه سعراً في مفتاح سعري معروف
+        # a positive numeric value under a known price key is enough
         def has_price(node) -> bool:
             if isinstance(node, dict):
                 for k, v in node.items():
@@ -1297,7 +1339,7 @@ class ProtocolProbe:
 
 
 def _shape(x: Any, depth: int = 0) -> str:
-    """خلاصة مختصرة لشكل بنية JSON (بدون القيم) لتشخيص الردود."""
+    """Short summary of a JSON structure's shape (no values) for diagnosing replies."""
     if depth > 3:
         return "…"
     if isinstance(x, dict):
@@ -1307,7 +1349,7 @@ def _shape(x: Any, depth: int = 0) -> str:
     return type(x).__name__
 
 
-# ════════════════════════ التطبيق التفاعلي ════════════════════════
+# ════════════════════════ Interactive app ════════════════════════
 class TradoWixApp:
     def __init__(self):
         self.recorder = TrafficRecorder()
@@ -1320,7 +1362,7 @@ class TradoWixApp:
         self._running = True
         self._status_line = ""
 
-    # ─────────── الترحيب وتسجيل الدخول ───────────
+    # ─────────── welcome & login ───────────
     def banner(self):
         print(f"""{C.BG_DARK}{C.CYAN}{C.BOLD}
   ████████╗██████╗ ██╗   ██╗ █████╗ ██████╗ ███████╗██╗    ██╗
@@ -1329,38 +1371,62 @@ class TradoWixApp:
      ██║   ██╔══██╗╚██╗ ██╔╝██╔══██║██║  ██║██╔══╝  ██║███╗██║
      ██║   ██║  ██║ ╚████╔╝ ██║  ██║██████╔╝███████╗╚███╔███╔╝
      ╚═╝   ╚═╝  ╚═╝  ╚═══╝  ╚═╝  ╚═╝╚═════╝ ╚══════╝ ╚══╝╚══╝ {C.RESET}
-  {C.BOLD}{APP_NAME} v{APP_VERSION} — عميل طرفية احترافي لمنصة TradoWix{C.RESET}
-  {C.DIM}بروتوكول مطابق للمنصة: REST + wss://api.tradowix.com/ws{C.RESET}
-  {C.DIM}كل الرسائل تُسجَّل في tradowix_traffic.jsonl للمراجعة{C.RESET}
+  {C.BOLD}{APP_NAME} v{APP_VERSION} — professional terminal client for TradoWix{C.RESET}
+  {C.DIM}Protocol matches the platform: REST + wss://api.tradowix.com/ws{C.RESET}
+  {C.DIM}Every message is logged to tradowix_traffic.jsonl for review{C.RESET}
 """)
 
     def do_login(self) -> bool:
-        print(f"{C.BOLD}— تسجيل الدخول إلى حسابك في TradoWix —{C.RESET}")
-        print(f"{C.DIM}(كلمة السر مخفية أثناء الكتابة — الحساب التجريبي كافٍ){C.RESET}\n")
-        email = input("البريد الإلكتروني: ").strip()
+        print(f"{C.BOLD}— Log in to your TradoWix account —{C.RESET}")
+        print(f"{C.DIM}(password is hidden while typing — a demo account is enough){C.RESET}\n")
+
+        def ask_manual() -> tuple[str, str]:
+            email = input("Email: ").strip()
+            if not email:
+                return "", ""
+            password = getpass.getpass("Password: ")
+            return email, password
+
+        # saved credentials? one Enter logs straight in
+        saved = load_credentials()
+        email = password = ""
+        if saved:
+            print(f"{C.CYAN}Saved account: {saved['email']}{C.RESET}")
+            if confirm("Log in with the saved credentials?", default_yes=True):
+                email, password = saved["email"], saved["password"]
         if not email:
-            return False
-        password = getpass.getpass("كلمة السر     : ")
-        if not password:
-            return False
+            email, password = ask_manual()
+            if not email or not password:
+                return False
 
         def ask_2fa() -> str:
-            print(f"{C.YELLOW}الحساب محمي بتحقق خطوتين — أدخل رمز المصادقة (من تطبيق Google Authenticator):{C.RESET}")
-            return input("رمز 2FA: ").strip()
+            print(f"{C.YELLOW}Account is protected by two-factor auth — enter the code (from Google Authenticator):{C.RESET}")
+            return input("2FA code: ").strip()
 
         ok = self.auth.login(email, password, interactive_2fa=ask_2fa)
+        if not ok and saved and email == saved["email"]:
+            # the saved password was rejected (changed?) — enter new ones in the same run
+            print(f"{C.YELLOW}(saved credentials were rejected — enter them manually){C.RESET}\n")
+            email, password = ask_manual()
+            if not email or not password:
+                return False
+            ok = self.auth.login(email, password, interactive_2fa=ask_2fa)
         if not ok:
             return False
 
-        # فحص الجلسة + الرصيد (REST بالكوكي — كما يفعل المتصفح تماماً)
+        # persist the working credentials for next time
+        if save_credentials(email, password):
+            print(f"{C.DIM}(credentials saved for next time — {CREDENTIALS_PATH}){C.RESET}")
+
+        # session check + balance (REST with the cookie — exactly like the browser)
         me = self.auth.me()
         bal = self.auth.balance()
         if bal:
             self._print_balance(bal)
 
-        # فتح قناة البيانات الحية
-        print(f"\n{C.DIM}… فتح قناة WebSocket: {WS_URL}{C.RESET}")
-        # كوكيز الجلسة تُرسل أيضاً في مصافحة WS — كما يفعل المتصفح بالضبط
+        # open the live-data channel
+        print(f"\n{C.DIM}… opening WebSocket channel: {WS_URL}{C.RESET}")
+        # session cookies are also sent in the WS handshake — exactly like the browser
         try:
             cookie_header = "; ".join(f"{c.name}={c.value}" for c in self.auth.http.cookies)
         except Exception:
@@ -1371,33 +1437,33 @@ class TradoWixApp:
             on_ready=self._on_ws_ready,
             on_status=self._on_ws_status,
             on_session_expired=self._on_session_expired,
-            # نفس UA لكل من REST و WS — الجلسة قد تكون مربوطة بالبصمة
+            # same UA for REST and WS — the session may be tied to the fingerprint
             user_agent=self.auth.http.headers.get("User-Agent", "Mozilla/5.0"),
             cookie_header=cookie_header,
         )
         self.probe = ProtocolProbe(self.ws)
         self.ws.run_forever(threaded=True)
 
-        # انتظار المصادقة (الترتيب الحرفي: authRequired → authenticate → authenticated)
+        # wait for authentication (the literal order: authRequired → authenticate → authenticated)
         deadline = time.time() + 15
         while time.time() < deadline and not self.ws.authenticated.is_set():
             time.sleep(0.25)
         if not self.ws.authenticated.is_set():
             if self.ws.session_expired:
-                print(f"{C.RED}✗ رفض السيرفر الجلسة (Invalid or expired session).{C.RESET}")
+                print(f"{C.RED}✗ The server rejected the session (Invalid or expired session).{C.RESET}")
             else:
-                print(f"{C.RED}⚠ لم تكتمل مصادقة قناة البيانات خلال 15 ثانية.{C.RESET}")
-                print(f"{C.DIM}راجع السجل: {TRAFFIC_LOG} — وشاركه لضبط الصيغة فوراً.{C.RESET}")
+                print(f"{C.RED}⚠ Data-channel authentication did not complete within 15 seconds.{C.RESET}")
+                print(f"{C.DIM}Check the log: {TRAFFIC_LOG} — and share it to tune the format immediately.{C.RESET}")
             return False
-        print(f"{C.GREEN}✓ قناة البيانات موثّقة ومتصلة (authenticated){C.RESET}")
+        print(f"{C.GREEN}✓ Data channel authenticated and connected (authenticated){C.RESET}")
         return True
 
     def _on_session_expired(self):
-        """انتهت الجلسة أثناء العمل — نعرض تنبيهاً في القائمة (خيار L لإعادة الدخول)."""
-        self._status_line = "انتهت الجلسة — اضغط L من القائمة الرئيسية لإعادة الدخول"
+        """Session expired mid-use — show a notice in the menu (option L to log in again)."""
+        self._status_line = "session expired — press L in the main menu to log in again"
 
     def _on_ws_ready(self):
-        # بعد ready نجلب الأصول فوراً (إن أمكن) لتجهيز قائمة العملات
+        # after ready, fetch the assets immediately (if possible) to prepare the asset list
         try:
             assets, err = self.probe.fetch_assets()
             if assets:
@@ -1416,7 +1482,7 @@ class TradoWixApp:
         self._status_line = s
 
     def _print_balance(self, bal: dict):
-        """اعرض الرصيد من أي بنية شائعة {demoBalance, balance} أو {demo:{},real:{}}."""
+        """Print the balance from any common shape {demoBalance, balance} or {demo:{},real:{}}."""
         def fmt(v):
             try:
                 return f"{float(v):,.2f}"
@@ -1425,25 +1491,25 @@ class TradoWixApp:
         demo = bal.get("demoBalance", bal.get("demo", {}).get("balance") if isinstance(bal.get("demo"), dict) else None)
         real = bal.get("balance", bal.get("real", {}).get("balance") if isinstance(bal.get("real"), dict) else None)
         cur = bal.get("currency") or bal.get("demoCurrency") or "$"
-        print(f"{C.GREEN}رصيدك — تجريبي: {fmt(demo) if demo is not None else '؟'} {cur}"
-              f"{C.RESET}{C.DIM} | حقيقي: {fmt(real) if real is not None else '؟'}{C.RESET}")
+        print(f"{C.GREEN}Your balance — demo: {fmt(demo) if demo is not None else '?'} {cur}"
+              f"{C.RESET}{C.DIM} | real: {fmt(real) if real is not None else '?'}{C.RESET}")
 
-    # ─────────── القائمة الرئيسية ───────────
+    # ─────────── main menu ───────────
     def main_menu(self):
         while self._running:
             print(f"""
-{C.BG_DARK}{C.BOLD}═════════════ القائمة الرئيسية ═════════════{C.RESET}
- {C.BOLD}1){C.RESET} الأسعار اللحظية  {C.BOLD}2){C.RESET} قائمة الأصول (العائد + الحالة)
- {C.BOLD}3){C.RESET} الشموع التاريخية (مع تمرير للخلف بدفعات)
- {C.BOLD}4){C.RESET} تنفيذ صفقة شراء/بيع {C.BOLD}(حساب تجريبي){C.RESET}
- {C.BOLD}5){C.RESET} الصفقات المفتوحة والمعلّقة (إنشاء/إلغاء أمر مؤجل)
- {C.BOLD}6){C.RESET} الرصيد + ضبط الحساب التجريبي
- {C.BOLD}7){C.RESET} حالة القناة + سجل آخر الرسائل
- {C.BOLD}8){C.RESET} الصفقات المغلقة والنتائج (WIN/LOSS)
- {C.BOLD}L){C.RESET} إعادة تسجيل الدخول (عند انتهاء الجلسة)
- {C.BOLD}0){C.RESET} خروج
-{C.DIM}الحالة: {self._status_line or '—'} | رسائل مستلمة: {self.ws.messages_in if self.ws else 0} | فرق ساعة السيرفر: {(self.ws.server_offset_ms if self.ws else 0):+.0f}ms{C.RESET}""")
-            choice = input("اختر رقم الأمر > ").strip()
+{C.BG_DARK}{C.BOLD}═════════════ MAIN MENU ═════════════{C.RESET}
+ {C.BOLD}1){C.RESET} Live prices  {C.BOLD}2){C.RESET} Asset list (payout + status)
+ {C.BOLD}3){C.RESET} Historical candles (scroll back in batches)
+ {C.BOLD}4){C.RESET} Place BUY/SELL trade {C.BOLD}(demo account){C.RESET}
+ {C.BOLD}5){C.RESET} Open & pending trades (create/cancel pending order)
+ {C.BOLD}6){C.RESET} Balance + demo account settings
+ {C.BOLD}7){C.RESET} Channel status + recent messages log
+ {C.BOLD}8){C.RESET} Closed trades & results (WIN/LOSS)
+ {C.BOLD}L){C.RESET} Log in again (when the session expires)
+ {C.BOLD}0){C.RESET} Exit
+{C.DIM}Status: {self._status_line or '—'} | messages received: {self.ws.messages_in if self.ws else 0} | server clock offset: {(self.ws.server_offset_ms if self.ws else 0):+.0f}ms{C.RESET}""")
+            choice = input("Select command > ").strip()
             actions = {
                 "1": self.cmd_live_price,
                 "2": self.cmd_assets,
@@ -1462,18 +1528,18 @@ class TradoWixApp:
                 try:
                     fn()
                 except KeyboardInterrupt:
-                    print(f"\n{C.YELLOW}(إلغاء){C.RESET}")
+                    print(f"\n{C.YELLOW}(cancelled){C.RESET}")
                 except Exception as e:  # noqa: BLE001
-                    print(f"{C.RED}خطأ غير متوقع: {e}{C.RESET}")
+                    print(f"{C.RED}unexpected error: {e}{C.RESET}")
 
-    # ─────────── 1) الأسعار اللحظية (بث لا يتوقف) ───────────
+    # ─────────── 1) live prices (non-stop stream) ───────────
     def cmd_live_price(self):
-        sym = choose_from_list("Live price — اختر الأصل:", self.asset_symbols)
+        sym = choose_from_list("Live price — choose asset:", self.asset_symbols)
         if not sym:
             return
-        print(f"\n{C.CYAN}— LIVE PRICE: {sym} — (Ctrl+C للعودة للقائمة){C.RESET}")
-        print(f"{C.DIM}البث لا يتوقف: مراقب صمت يعيد الاشتراك تلقائياً، والقناة"
-              f" تعيد الاتصال بنفسها عند أي انقطاع.{C.RESET}")
+        print(f"\n{C.CYAN}— LIVE PRICE: {sym} — (Ctrl+C to return to the menu){C.RESET}")
+        print(f"{C.DIM}The stream never stops: a silence watchdog resubscribes automatically,"
+              f" and the channel reconnects by itself on any drop.{C.RESET}")
 
         last_tick = {"t": time.time()}
         last_price = {"p": None}
@@ -1488,7 +1554,8 @@ class TradoWixApp:
                 return
             s = json.dumps(msg, ensure_ascii=False)
             low = s.lower()
-            # الرسالة تخصنا إن ذكرت رمزنا، أو كانت سعراً مجرداً بلا رمز أصل آخر
+            # the message is ours if it mentions our symbol, or is a bare price
+            # with no other asset symbol
             if sym.lower() not in low:
                 if re.search(r'"(symbol|asset|pair|instrument|market|ticker|code)"\s*:', low):
                     return
@@ -1507,32 +1574,32 @@ class TradoWixApp:
                   f"  ticks {ticks['n']}" + " " * 8, end="\r")
 
         topics = self.probe.watch_price(sym, on_msg)
-        print(f"{C.DIM}مواضيع الاشتراك: {topics}{C.RESET}")
+        print(f"{C.DIM}Subscription topics: {topics}{C.RESET}")
         try:
-            while True:                      # ← لا حد زمني — البث لا ينام
+            while True:                      # ← no time limit — the stream never sleeps
                 time.sleep(1.0)
                 silent_for = time.time() - last_tick["t"]
                 if silent_for > 12 and not self.ws.session_expired:
-                    # مراقب الصمت: أعد الاشتراك + اطلب سعراً صريحاً
+                    # silence watchdog: resubscribe + request an explicit quote
                     resub_count["n"] += 1
-                    last_tick["t"] = time.time()          # منع التكرار الأعمى
-                    print(f"\n{C.YELLOW}[watchdog] لا بيانات منذ {silent_for:.0f}s"
-                          f" — إعادة اشتراك ({resub_count['n']}){C.RESET}")
+                    last_tick["t"] = time.time()          # prevent blind re-triggering
+                    print(f"\n{C.YELLOW}[watchdog] no data for {silent_for:.0f}s"
+                          f" — resubscribing ({resub_count['n']}){C.RESET}")
                     self.ws._resubscribe()
                     self.ws.send({"type": "getQuote", "data": {"symbol": sym}})
                     self.ws.send({"type": "getPrice", "data": {"symbol": sym}})
                     self.ws.send({"type": "subscribe", "topics": [t for t in topics]})
                 if not self.ws.authenticated.is_set() and not self.ws.session_expired:
-                    print(f"{C.YELLOW}[reconnecting… القناة تعيد الاتصال بنفسها —"
-                          f" البث سيعود تلقائياً]{C.RESET}")
+                    print(f"{C.YELLOW}[reconnecting… the channel is reconnecting by itself —"
+                          f" the stream will resume automatically]{C.RESET}")
                     time.sleep(2)
         except KeyboardInterrupt:
             pass
-        print(f"\n{C.DIM}(توقف البث بالطلب — ticks: {ticks['n']} | HI {hi['v']} | LO {lo['v']})"
+        print(f"\n{C.DIM}(stream stopped on request — ticks: {ticks['n']} | HI {hi['v']} | LO {lo['v']})"
               f"{C.RESET}")
 
     def _find_price(self, msg: dict) -> Optional[float]:
-        """استخرج قيمة سعرية من أي شكل رسالة شائع (يشمل المتداخل والمصفوفات)."""
+        """Extract a price value from any common message shape (nested and arrays included)."""
         keys = ("price", "quote", "last", "lastPrice", "value", "rate", "currentPrice",
                 "ask", "bid", "close", "c")
 
@@ -1558,20 +1625,21 @@ class TradoWixApp:
 
         return scan(msg)
 
-    # ─────────── 2) قائمة الأصول (عرض إنجليزي دقيق) ───────────
+    # ─────────── 2) asset list (precise English display) ───────────
     def cmd_assets(self):
         print(f"\n{C.CYAN}— ASSET LIST (payout % + status) —{C.RESET}")
         assets, err = self.probe.fetch_assets()
         if not assets:
-            print(f"{C.YELLOW}تعذّر جلب القائمة الحية من السيرفر: {err}{C.RESET}")
-            print(f"{C.DIM}تُعرض القائمة المرجعية من الكود المفكك (143 أداة، بدون عائد حي):{C.RESET}\n")
+            print(f"{C.YELLOW}Could not fetch the live list from the server: {err}{C.RESET}")
+            print(f"{C.DIM}Showing the reference list from the decompiled code "
+                  f"(no live payouts):{C.RESET}\n")
             for i, a in enumerate(FALLBACK_ASSETS, 1):
                 print(f"  {i:3d}. {a}", end="  |" if i % 4 else "\n")
             print()
             return
         self.live_assets = assets
         rows = self._normalize_assets(assets)
-        filt = input(f"{C.DIM}فلتر بالاسم (Enter = الكل): {C.RESET}").strip().upper()
+        filt = input(f"{C.DIM}Filter by name (Enter = all): {C.RESET}").strip().upper()
         if filt:
             rows = [r for r in rows if filt in r["symbol"].upper()]
         print(f"\n{C.BOLD}  {'#':>4}  {'SYMBOL':<18} {'PAYOUT%':>8}  {'STATUS':<8}{C.RESET}")
@@ -1589,8 +1657,8 @@ class TradoWixApp:
         print("  " + "─" * 46)
         print(f"{C.DIM}  Total: {len(rows)} | Open: {n_open} | Closed/Unknown: {len(rows) - n_open}"
               f" | Sorted by payout%{C.RESET}")
-        # تفاصيل خام دقيقة لأداة واحدة
-        want = input(f"{C.DIM}SYMBOL للتفاصيل الخام الكاملة (Enter = رجوع): {C.RESET}").strip().upper()
+        # precise raw details for a single asset
+        want = input(f"{C.DIM}SYMBOL for full raw details (Enter = back): {C.RESET}").strip().upper()
         if want:
             for a in assets:
                 sym = str(a.get("symbol") or a.get("asset") or a.get("name")
@@ -1598,7 +1666,7 @@ class TradoWixApp:
                 if sym.upper() == want:
                     print(json.dumps(a, ensure_ascii=False, indent=1)[:2000])
                     return
-            print(f"{C.YELLOW}غير موجود في القائمة الحالية.{C.RESET}")
+            print(f"{C.YELLOW}Not found in the current list.{C.RESET}")
 
     def _normalize_assets(self, assets: list[dict]) -> list[dict]:
         def pick(d, keys, default=None):
@@ -1616,7 +1684,7 @@ class TradoWixApp:
                 payout = float(m.group(1)) if m else None
             if isinstance(payout, (int, float)):
                 payout = float(payout)
-                if payout <= 1:      # 0.92 شكل نسبي
+                if payout <= 1:      # 0.92 = relative form
                     payout *= 100
                 payout = round(payout, 1)
             state_raw = pick(a, ["status", "state", "isOpen", "open", "active", "tradable",
@@ -1637,28 +1705,28 @@ class TradoWixApp:
         rows.sort(key=lambda r: (-(r["payout"] or 0), r["symbol"]))
         return rows
 
-    # ─────────── 3) الشموع التاريخية بترقيم صفحات ───────────
+    # ─────────── 3) historical candles with pagination ───────────
     def cmd_candles(self):
-        sym = choose_from_list("اختر الأصل (مثال: EURUSD-OTC أو BTCUSD):", self.asset_symbols)
+        sym = choose_from_list("Choose asset (e.g. EURUSD-OTC or BTCUSD):", self.asset_symbols)
         if not sym:
             return
-        tf = input_default("الإطار الزمني", "M1").upper()
+        tf = input_default("Timeframe", "M1").upper()
         if tf not in TIMEFRAMES:
-            print(f"{C.RED}إطار غير معروف. المتاح: {', '.join(TIMEFRAMES)}{C.RESET}")
+            print(f"{C.RED}Unknown timeframe. Available: {', '.join(TIMEFRAMES)}{C.RESET}")
             return
-        count = input_default("عدد الشموع في الدفعة", "300")
+        count = input_default("Candles per batch", "300")
         try:
             count = max(10, min(int(float(count)), 5000))
         except ValueError:
             count = 300
 
         tf_minutes = TIMEFRAMES[tf]
-        end_ms: Optional[float] = None   # None = الآن
+        end_ms: Optional[float] = None   # None = now
         candles: list[CandleData] = []
 
         def load():
             nonlocal candles, end_ms
-            print(f"{C.DIM}… جلب الشموع (النهاية: "
+            print(f"{C.DIM}… fetching candles (end: "
                   f"{ts_to_str((end_ms or time.time()*1000)/1000)})…{C.RESET}")
             candles, err = self.probe.fetch_candles(sym, tf, count, end_ms)
             if err:
@@ -1666,20 +1734,20 @@ class TradoWixApp:
                 return False
             if candles:
                 n = len(candles)
-                print(f"{C.GREEN}✓ وصلت {n} شمعة من السيرفر"
-                      f"{f' (طلبت {count})' if n != count else ''}{C.RESET}")
+                print(f"{C.GREEN}✓ received {n} candles from the server"
+                      f"{f' (requested {count})' if n != count else ''}{C.RESET}")
                 self._show_candles(sym, tf, candles)
             return bool(candles)
 
         if not load():
             return
 
-        # ── حلقة التمرير للخلف/الأمام ──
+        # ── scroll back/forward loop ──
         while True:
             print(f"""
-{C.BOLD}التمرير:{C.RESET} {C.YELLOW}b{C.RESET}=دفعة أقدم ({count} شمعة) | {C.YELLOW}f{C.RESET}=دفعة أحدث | {C.YELLOW}1d{C.RESET}=يوم للخلف | {C.YELLOW}2d{C.RESET}=يومان للخلف | {C.YELLOW}5d{C.RESET}=خمسة أيام
-      {C.YELLOW}gd{C.RESET}=اذهب لتاريخ محدد | {C.YELLOW}s{C.RESET}=حفظ CSV | {C.YELLOW}m{C.RESET}=تغيير عدد الدفعة | {C.YELLOW}q{C.RESET}=خروج""")
-            cmd = input("تمرير > ").strip().lower()
+{C.BOLD}Scroll:{C.RESET} {C.YELLOW}b{C.RESET}=older batch ({count} candles) | {C.YELLOW}f{C.RESET}=newer batch | {C.YELLOW}1d{C.RESET}=1 day back | {C.YELLOW}2d{C.RESET}=2 days back | {C.YELLOW}5d{C.RESET}=5 days
+      {C.YELLOW}gd{C.RESET}=go to a specific date | {C.YELLOW}s{C.RESET}=save CSV | {C.YELLOW}m{C.RESET}=change batch size | {C.YELLOW}q{C.RESET}=quit""")
+            cmd = input("scroll > ").strip().lower()
             if cmd in ("q", ""):
                 return
             if not candles:
@@ -1692,20 +1760,20 @@ class TradoWixApp:
                 if end_ms > time.time() * 1000:
                     end_ms = None
             elif cmd == "m":
-                count = max(10, min(int(float(input_default("عدد الشموع", str(count)))), 5000))
+                count = max(10, min(int(float(input_default("Candles", str(count)))), 5000))
                 continue
             elif cmd == "s":
                 self._save_candles_csv(sym, tf, candles)
                 continue
             elif cmd == "gd":
-                dstr = input("تاريخ النهاية (YYYY-MM-DD [HH:MM]): ").strip()
+                dstr = input("End date (YYYY-MM-DD [HH:MM]): ").strip()
                 try:
                     dt = datetime.strptime(dstr, "%Y-%m-%d %H:%M")
                 except ValueError:
                     try:
                         dt = datetime.strptime(dstr, "%Y-%m-%d")
                     except ValueError:
-                        print(f"{C.RED}تاريخ غير مفهوم{C.RESET}")
+                        print(f"{C.RED}Unrecognized date{C.RESET}")
                         continue
                 end_ms = dt.timestamp() * 1000
             elif re.fullmatch(r"(\d+(?:\.\d+)?)d", cmd):
@@ -1714,24 +1782,24 @@ class TradoWixApp:
             elif cmd == "":
                 return
             else:
-                print(f"{C.DIM}أمر غير معروف{C.RESET}")
+                print(f"{C.DIM}Unknown command{C.RESET}")
                 continue
             load()
 
     def _show_candles(self, sym: str, tf: str, candles: list[CandleData]):
-        print(f"\n{C.BOLD}— شموع {sym} [{tf}] — الأحدث أولاً (آخر 20 شمعة) —{C.RESET}")
+        print(f"\n{C.BOLD}— {sym} [{tf}] candles — newest first (last 20) —{C.RESET}")
         for cd in candles[-20:][::-1]:
             color = C.GREEN if cd.c >= cd.o else C.RED
             print(f"  {ts_to_str(cd.ts)}  {color}O:{cd.o:g} H:{cd.h:g} "
                   f"L:{cd.l:g} C:{cd.c:g}{C.RESET}"
                   + (f"  V:{cd.v:g}" if cd.v else ""))
-        # إحصاء سريع
+        # quick stats
         ups = sum(1 for c in candles if c.c >= c.o)
         first, last = candles[0], candles[-1]
         chg = (last.c / first.c - 1) * 100 if first.c else 0
-        print(f"{C.DIM}  المدى: {ts_to_str(first.ts)} ← {ts_to_str(last.ts)}"
-              f" | صاعدة {ups}/{len(candles)} ({ups/len(candles)*100:.0f}%)"
-              f" | تغير الفترة: {chg:+.3f}٪{C.RESET}")
+        print(f"{C.DIM}  Range: {ts_to_str(first.ts)} → {ts_to_str(last.ts)}"
+              f" | bullish {ups}/{len(candles)} ({ups/len(candles)*100:.0f}%)"
+              f" | period change: {chg:+.3f}%{C.RESET}")
 
     def _save_candles_csv(self, sym: str, tf: str, candles: list[CandleData]):
         safe = re.sub(r"[^A-Za-z0-9_-]+", "_", f"{sym}_{tf}")
@@ -1741,55 +1809,55 @@ class TradoWixApp:
             f.write("timestamp,datetime,open,high,low,close,volume\n")
             for c in candles:
                 f.write(f"{int(c.ts)},{ts_to_str(c.ts)},{c.o},{c.h},{c.l},{c.c},{c.v}\n")
-        print(f"{C.GREEN}✓ حُفظت {len(candles)} شمعة في: {path}{C.RESET}")
+        print(f"{C.GREEN}✓ saved {len(candles)} candles to: {path}{C.RESET}")
 
-    # ─────────── 4) تنفيذ صفقة (حساب تجريبي) ───────────
+    # ─────────── 4) place a trade (demo account) ───────────
     def cmd_trade(self):
-        print(f"\n{C.CYAN}— تنفيذ صفقة على الحساب التجريبي —{C.RESET}")
+        print(f"\n{C.CYAN}— Place a trade on the demo account —{C.RESET}")
         bal = self.auth.balance()
         if bal:
             self._print_balance(bal)
 
-        sym = choose_from_list("الأصل:", self.asset_symbols)
+        sym = choose_from_list("Asset:", self.asset_symbols)
         if not sym:
             return
-        direction = input("الاتجاه  [b]=شراء/صعود  [s]=بيع/هبوط: ").strip().lower()
-        if direction not in ("b", "s", "buy", "sell", "شراء", "بيع"):
-            print(f"{C.RED}اتجاه غير صالح{C.RESET}")
+        direction = input("Direction  [b]=buy/up  [s]=sell/down: ").strip().lower()
+        if direction not in ("b", "s", "buy", "sell"):
+            print(f"{C.RED}Invalid direction{C.RESET}")
             return
-        is_buy = direction in ("b", "buy", "شراء")
+        is_buy = direction in ("b", "buy")
         try:
-            amount = float(input_default("المبلغ بالدولار", "10"))
+            amount = float(input_default("Amount in USD", "10"))
             assert amount > 0
         except (ValueError, AssertionError):
-            print(f"{C.RED}مبلغ غير صالح{C.RESET}")
+            print(f"{C.RED}Invalid amount{C.RESET}")
             return
-        print(f"{C.DIM}مدة انتهاء شائعة: {', '.join(self._human_dur(d) for d in DURATIONS[:7])}{C.RESET}")
-        dur_raw = input_default("المدة (ثوانٍ أو بصيغة 1m/2m/5m/1h)", "60")
+        print(f"{C.DIM}Common expiry durations: {', '.join(self._human_dur(d) for d in DURATIONS[:7])}{C.RESET}")
+        dur_raw = input_default("Duration (seconds or 1m/2m/5m/1h)", "60")
         try:
             duration = self._parse_duration(dur_raw)
             assert duration > 0
         except (ValueError, AssertionError):
-            print(f"{C.RED}مدة غير صالحة{C.RESET}")
+            print(f"{C.RED}Invalid duration{C.RESET}")
             return
 
-        print(f"\n{C.BOLD}مراجعة الصفقة:{C.RESET}")
-        print(f"  الأصل: {sym} | الاتجاه: {'شراء ↑' if is_buy else 'بيع ↓'}"
-              f" | المبلغ: ${amount:g} | المدة: {self._human_dur(duration)}"
-              f" | النوع: تجريبي (ديمو)")
-        if not confirm("تنفيذ الصفقة الآن؟"):
-            print(f"{C.DIM}(أُلغيت){C.RESET}")
+        print(f"\n{C.BOLD}Trade review:{C.RESET}")
+        print(f"  Asset: {sym} | Direction: {'BUY ↑' if is_buy else 'SELL ↓'}"
+              f" | Amount: ${amount:g} | Duration: {self._human_dur(duration)}"
+              f" | Type: demo")
+        if not confirm("Execute the trade now?"):
+            print(f"{C.DIM}(cancelled){C.RESET}")
             return
 
-        # ── المحرك التكيّفي: يتعلم الحقول من ردود السيرفر نفسها ──
-        # (رد حي فعلي من السيرفر: "Missing required fields: symbol, direction, amount"
-        #  ⇒ الصيغة الأولى الآن تحمل هذه الحقول بالضبط في المستوى الأعلى)
+        # ── adaptive engine: learns the fields from the server's own replies ──
+        # (an actual live server reply: "Missing required fields: symbol, direction, amount"
+        #  ⇒ the first candidate now carries exactly these fields at top level)
         resp, err, note = self.probe.place_trade(sym, is_buy, amount, duration)
         if resp is None:
-            print(f"{C.RED}✗ لم تُنفَّذ الصفقة — {err}{C.RESET}")
-            print(f"{C.DIM}راجع السجل: {TRAFFIC_LOG}{C.RESET}")
+            print(f"{C.RED}✗ Trade NOT executed — {err}{C.RESET}")
+            print(f"{C.DIM}Check the log: {TRAFFIC_LOG}{C.RESET}")
             return
-        print(f"{C.GREEN}✓ نُفِّذت الصفقة عبر: {note}{C.RESET}")
+        print(f"{C.GREEN}✓ Trade executed via: {note}{C.RESET}")
         trade_id = None
         entry = None
         try:
@@ -1802,13 +1870,14 @@ class TradoWixApp:
         except Exception:
             pass
         if trade_id:
-            print(f"  معرّف الصفقة: {trade_id}"
-                  + (f" | سعر الدخول: {entry:g}" if entry else ""))
+            print(f"  Trade ID: {trade_id}"
+                  + (f" | entry price: {entry:g}" if entry else ""))
         self._watch_trade_result(sym, trade_id, duration)
 
     def _watch_trade_result(self, sym: str, trade_id: Optional[str], duration: int):
-        """تتبع نتيجة الصفقة حية: يعرض السعر الجاري + النتيجة فور وصولها."""
-        print(f"\n{C.DIM}— تتبع الصفقة (Ctrl+C للخروج للتتبع الخلفي) —{C.RESET}")
+        """Track the trade result live: shows the running price + the result the
+        moment it arrives."""
+        print(f"\n{C.DIM}— Tracking the trade (Ctrl+C to skip live tracking) —{C.RESET}")
         done = {"hit": False}
 
         def on_msg(msg: dict):
@@ -1817,8 +1886,8 @@ class TradoWixApp:
             mine = (trade_id and trade_id in s) or \
                    (sym.lower() in s.lower() and mtype.lower() in
                     ("tradeclosed", "tradesettled", "traderesult", "tradewon", "tradelost",
-                     "tradeupdate", "tradeexpired", "closeTrade", "tradeClosed",
-                     "positionclosed", "tradeupdated"))
+                     "tradeupdate", "tradeexpired", "closetrade", "positionclosed",
+                     "tradeupdated"))
             if not mine:
                 return
             rows = extract_closed_trades(msg)
@@ -1830,18 +1899,19 @@ class TradoWixApp:
                 exit_p = t.get("exit")
                 if profit is not None or status in ("win", "loss"):
                     done["hit"] = True
-                    col = C.GREEN if (status == "win" or (profit or 0) >= 0) else C.RED
-                    word = "ربح ✓" if (status == "win" or (profit or 0) >= 0) else "خسارة ✗"
-                    print(f"\n{col}{C.BOLD}★ نتيجة الصفقة: {word}"
-                          + (f" | الربح: ${profit:+.2f}" if profit is not None else "")
-                          + (f" | سعر الإغلاق: {exit_p:g}" if exit_p else "")
+                    won = (status == "win" or (profit or 0) >= 0)
+                    col = C.GREEN if won else C.RED
+                    word = "WIN ✓" if won else "LOSS ✗"
+                    print(f"\n{col}{C.BOLD}★ TRADE RESULT: {word}"
+                          + (f" | profit: ${profit:+.2f}" if profit is not None else "")
+                          + (f" | close price: {exit_p:g}" if exit_p else "")
                           + f"{C.RESET}")
-                    print(f"{C.DIM}الرد الكامل: {s[:400]}{C.RESET}")
+                    print(f"{C.DIM}Full reply: {s[:400]}{C.RESET}")
                     return
 
         self.ws.on("*", on_msg)
         try:
-            deadline = time.time() + duration + 90     # سماحية 90ث بعد انتهاء المدة
+            deadline = time.time() + duration + 90     # 90s grace after expiry
             last_price = {"p": None}
             while time.time() < deadline and not done["hit"]:
                 time.sleep(0.5)
@@ -1858,8 +1928,8 @@ class TradoWixApp:
             except (KeyError, ValueError):
                 pass
         if not done["hit"]:
-            print(f"\n{C.YELLOW}لم تصل رسالة نتيجة خلال المهلة — راجع القائمة 8"
-                  f" (الصفقات المغلقة) لجلب النتيجة.{C.RESET}")
+            print(f"\n{C.YELLOW}No result message arrived within the timeout — check option 8"
+                  f" (closed trades) to fetch the result.{C.RESET}")
 
     @staticmethod
     def _parse_duration(raw: str) -> int:
@@ -1873,31 +1943,31 @@ class TradoWixApp:
     @staticmethod
     def _human_dur(sec: int) -> str:
         if sec < 60:
-            return f"{sec}ث"
+            return f"{sec}s"
         if sec < 3600:
-            return f"{sec // 60}د"
+            return f"{sec // 60}m"
         if sec < 86400:
             h, m = divmod(sec, 3600)
-            return f"{h}س" + (f"{m // 60}د" if m >= 60 else "")
-        return f"{sec // 86400}ي"
+            return f"{h}h" + (f"{m // 60}m" if m >= 60 else "")
+        return f"{sec // 86400}d"
 
-    # ─────────── 5) الصفقات المفتوحة والمعلّقة ───────────
+    # ─────────── 5) open & pending trades ───────────
     def cmd_trades_list(self):
         print(f"""
-{C.BOLD}الصفقات:{C.RESET}
- {C.BOLD}1){C.RESET} الصفقات المفتوحة (الحية)
- {C.BOLD}2){C.RESET} إنشاء أمر معلّق/مؤجّل (Pending Trade)
- {C.BOLD}3){C.RESET} إلغاء أمر معلّق
- {C.BOLD}4){C.RESET} سجل آخر رسائل الصفقات من القناة
- {C.BOLD}0){C.RESET} رجوع""")
+{C.BOLD}Trades:{C.RESET}
+ {C.BOLD}1){C.RESET} Open (live) trades
+ {C.BOLD}2){C.RESET} Create pending/deferred order (Pending Trade)
+ {C.BOLD}3){C.RESET} Cancel a pending order
+ {C.BOLD}4){C.RESET} Recent trade messages from the channel
+ {C.BOLD}0){C.RESET} Back""")
         c = input("> ").strip()
         if c == "1":
             rows, err = self.probe.fetch_open_trades()
             if rows:
                 self._print_trade_table(rows)
             else:
-                print(f"{C.YELLOW}تعذّر جلب الصفقات المفتوحة: {err or 'لا رد'}{C.RESET}"
-                      f"{C.DIM} — جرّب خيار 4 (سجل رسائل الصفقات).{C.RESET}")
+                print(f"{C.YELLOW}Could not fetch open trades: {err or 'no reply'}{C.RESET}"
+                      f"{C.DIM} — try option 4 (trade messages log).{C.RESET}")
         elif c == "2":
             self._create_pending()
         elif c == "3":
@@ -1905,22 +1975,23 @@ class TradoWixApp:
         elif c == "4":
             self._show_trades_from_log()
 
-    # ─────────── 8) الصفقات المغلقة (النتائج) ───────────
+    # ─────────── 8) closed trades (results) ───────────
     def cmd_closed_trades(self):
         print(f"\n{C.CYAN}— Closed trades & results —{C.RESET}")
         rows, err = self.probe.fetch_closed_trades()
         if not rows:
-            # مسار احتياطي عبر REST (إن وُجد endpoint للسجل)
+            # fallback via REST (if a history endpoint exists)
             rows = self._closed_trades_rest()
         if not rows:
-            print(f"{C.YELLOW}تعذّر جلب سجل الصفقات المغلقة: {err or 'لا رد'}{C.RESET}")
-            print(f"{C.DIM}نصيحة: نفّذ صفقة تجريبية (خيار 4) وستُتتبَّع نتيجتها مباشرة،"
-                  f" ثم شارك {TRAFFIC_LOG} لضبط صيغة السجل.{C.RESET}")
+            print(f"{C.YELLOW}Could not fetch the closed-trades history: {err or 'no reply'}{C.RESET}")
+            print(f"{C.DIM}Tip: place a demo trade (option 4) and its result will be tracked live,"
+                  f" then share {TRAFFIC_LOG} to tune the history format.{C.RESET}")
             return
         self._print_trade_table(rows)
 
     def _closed_trades_rest(self) -> list[dict]:
-        """جرّب مسارات REST الشائعة لسجل الصفقات (بكوكي الجلسة) — 404 يعني لا شيء."""
+        """Try common REST paths for the trade history (with the session cookie) —
+        404 means nothing."""
         out: list[dict] = []
         for path in ("/api/user/trades", "/api/user/trades/history",
                      "/api/trades", "/api/trades/history", "/api/user/history"):
@@ -1936,13 +2007,13 @@ class TradoWixApp:
                 continue
             out = extract_closed_trades(data)
             if out:
-                print(f"{C.DIM}(جُلبت عبر REST: {path}){C.RESET}")
+                print(f"{C.DIM}(fetched via REST: {path}){C.RESET}")
                 break
         return out
 
     @staticmethod
     def _print_trade_table(rows: list[dict]):
-        """جدول صفقات دقيق بالإنجليزية: TIME | SYMBOL | DIR | AMOUNT | ENTRY→EXIT | RESULT."""
+        """Precise English trade table: TIME | SYMBOL | DIR | AMOUNT | ENTRY→EXIT | RESULT."""
         def fnum(v, nd=2):
             try:
                 return f"{float(v):,.{nd}f}"
@@ -1984,30 +2055,30 @@ class TradoWixApp:
               + (f" | Net P/L: {'+' if total_profit >= 0 else ''}{total_profit:,.2f}$"
                  if any(isinstance(t.get('profit'), (int, float)) for t in rows) else "")
               + f"{C.RESET}")
-        if n and confirm("عرض الرد الخام لصفقة معينة؟ (معرّفها/رقمها)", default_yes=False):
-            i = input("رقم الصفقة في الجدول [1-N]: ").strip()
+        if n and confirm("Show the raw reply of a specific trade?", default_yes=False):
+            i = input("Trade row number [1-N]: ").strip()
             if i.isdigit() and 1 <= int(i) <= n:
                 print(json.dumps(rows[int(i) - 1], ensure_ascii=False, indent=1)[:1500])
 
     def _create_pending(self):
-        print(f"\n{C.CYAN}— إنشاء أمر معلّق (ينفّذ تلقائياً عند سعر/وقت محدد) —{C.RESET}")
-        sym = choose_from_list("الأصل:", self.asset_symbols)
+        print(f"\n{C.CYAN}— Create a pending order (executes automatically at a price/time) —{C.RESET}")
+        sym = choose_from_list("Asset:", self.asset_symbols)
         if not sym:
             return
-        direction = input("الاتجاه  [b]=شراء  [s]=بيع: ").strip().lower()
-        is_buy = direction in ("b", "buy", "شراء")
+        direction = input("Direction  [b]=buy  [s]=sell: ").strip().lower()
+        is_buy = direction in ("b", "buy")
         try:
-            amount = float(input_default("المبلغ بالدولار", "10"))
-            duration = self._parse_duration(input_default("المدة بعد التفعيل", "60"))
-            trigger = float(input("سعر التفعيل (اتركه فارغاً للتفعيل الزمني): ").strip() or "nan")
+            amount = float(input_default("Amount in USD", "10"))
+            duration = self._parse_duration(input_default("Duration after activation", "60"))
+            trigger = float(input("Trigger price (leave empty for time-based activation): ").strip() or "nan")
         except ValueError:
-            print(f"{C.RED}إدخال غير صالح{C.RESET}")
+            print(f"{C.RED}Invalid input{C.RESET}")
             return
-        when = input("وقت التفعيل (YYYY-MM-DD HH:MM — فارغ = فوري عند السعر): ").strip()
+        when = input("Activation time (YYYY-MM-DD HH:MM — empty = immediately at price): ").strip()
         candidates = []
         base = {"symbol": sym, "direction": "buy" if is_buy else "sell", "amount": amount,
                 "duration": duration, "account": "demo"}
-        if trigger == trigger:  # ليس NaN
+        if trigger == trigger:  # not NaN
             candidates.append({"type": "createPendingTrade", "data": {**base, "triggerPrice": trigger}})
             candidates.append({"type": "pendingTrade", "data": {**base, "triggerPrice": trigger}})
             candidates.append({"type": "createPendingOrder", "data": {**base, "triggerPrice": trigger}})
@@ -2019,7 +2090,7 @@ class TradoWixApp:
             if ts:
                 candidates.append({"type": "createPendingTrade",
                                    "data": {**base, "triggerAt": ts}})
-        candidates.append({"type": "createPendingTrade", "data": base})  # الحد الأدنى
+        candidates.append({"type": "createPendingTrade", "data": base})  # bare minimum
         for msg in candidates:
             resp, err = self.ws.request(msg, timeout=10)
             if resp is None and "Unknown message type" in (err or ""):
@@ -2027,13 +2098,13 @@ class TradoWixApp:
             if resp and resp.get("type") == "error" and "Unknown message type" in \
                     str(resp.get("data", {}).get("error", "")):
                 continue
-            print(f"{C.GREEN}✓ أُرسل الأمر ({msg.get('type')}){C.RESET}")
-            print(f"  الرد: {json.dumps(resp or err, ensure_ascii=False)[:300]}")
+            print(f"{C.GREEN}✓ Command sent ({msg.get('type')}){C.RESET}")
+            print(f"  Reply: {json.dumps(resp or err, ensure_ascii=False)[:300]}")
             return
-        print(f"{C.RED}لم تقبل أي صيغة للأمر المعلّق — شارك السجل للضبط.{C.RESET}")
+        print(f"{C.RED}No pending-order format was accepted — share the log for tuning.{C.RESET}")
 
     def _cancel_pending(self):
-        order_id = input("معرّف الأمر المعلّق (من قائمة الأوامر/السجل): ").strip()
+        order_id = input("Pending order ID (from the order list/log): ").strip()
         if not order_id:
             return
         for msg in ({"type": "cancelPendingTrade", "data": {"orderId": order_id}},
@@ -2045,9 +2116,9 @@ class TradoWixApp:
             if resp and resp.get("type") == "error" and "Unknown message type" in \
                     str(resp.get("data", {}).get("error", "")):
                 continue
-            print(f"الرد: {json.dumps(resp or err, ensure_ascii=False)[:300]}")
+            print(f"Reply: {json.dumps(resp or err, ensure_ascii=False)[:300]}")
             return
-        print(f"{C.RED}لم تقبل أي صيغة.{C.RESET}")
+        print(f"{C.RED}No format was accepted.{C.RESET}")
 
     def _request_list(self, title: str, msgs: list[dict], profile_key: str):
         known = self.probe.profile.get(profile_key)
@@ -2064,14 +2135,14 @@ class TradoWixApp:
             self.probe.profile[profile_key] = idx
             self.probe.save_profile()
             print(f"\n{C.BOLD}— {title} —{C.RESET}")
-            print(json.dumps(resp or {"خطأ": err}, ensure_ascii=False, indent=1)[:3000])
+            print(json.dumps(resp or {"error": err}, ensure_ascii=False, indent=1)[:3000])
             return
-        print(f"{C.YELLOW}لم تقبل أي صيغة — جرّب السجل (خيار 4).{C.RESET}")
+        print(f"{C.YELLOW}No format was accepted — try the log (option 4).{C.RESET}")
 
     def _show_trades_from_log(self):
-        """اعرض آخر الرسائل التي تحمل كلمات صفقات من ملف السجل."""
+        """Show the recent messages containing trade keywords from the log file."""
         if not os.path.exists(TRAFFIC_LOG):
-            print(f"{C.DIM}لا يوجد سجل بعد.{C.RESET}")
+            print(f"{C.DIM}No log yet.{C.RESET}")
             return
         hits = []
         with open(TRAFFIC_LOG, encoding="utf-8") as f:
@@ -2079,92 +2150,93 @@ class TradoWixApp:
                 if re.search(r"trade|order|position|deal", line, re.I):
                     hits.append(line.strip())
         if not hits:
-            print(f"{C.DIM}لا رسائل صفقات في السجل بعد.{C.RESET}")
+            print(f"{C.DIM}No trade messages in the log yet.{C.RESET}")
             return
         for line in hits[-15:]:
             print("  " + line[:240])
 
-    # ─────────── 6) الرصيد وضبط الديمو ───────────
+    # ─────────── 6) balance & demo settings ───────────
     def cmd_balance(self):
         bal = self.auth.balance()
         if bal:
             self._print_balance(bal)
         else:
-            print(f"{C.YELLOW}تعذّر جلب الرصيد عبر REST.{C.RESET}")
+            print(f"{C.YELLOW}Could not fetch the balance via REST.{C.RESET}")
         print(f"""
-{C.BOLD}خيارات الحساب التجريبي:{C.RESET}
- {C.BOLD}1){C.RESET} تعيين رصيد الديمو (مثال 10000)
- {C.BOLD}2){C.RESET} تصفير الديمو وإعادة 10,000$
- {C.BOLD}0){C.RESET} رجوع""")
+{C.BOLD}Demo account options:{C.RESET}
+ {C.BOLD}1){C.RESET} Set the demo balance (e.g. 10000)
+ {C.BOLD}2){C.RESET} Reset the demo account back to 10,000$
+ {C.BOLD}0){C.RESET} Back""")
         c = input("> ").strip()
         if c == "1":
             try:
-                amount = float(input("رصيد الديمو الجديد: "))
+                amount = float(input("New demo balance: "))
                 data = self.auth.demo_set(amount)
-                print(f"الرد: {json.dumps(data, ensure_ascii=False)[:200]}")
+                print(f"Reply: {json.dumps(data, ensure_ascii=False)[:200]}")
             except ValueError:
-                print(f"{C.RED}رقم غير صالح{C.RESET}")
+                print(f"{C.RED}Invalid number{C.RESET}")
         elif c == "2":
             data = self.auth.demo_reset()
-            print(f"الرد: {json.dumps(data, ensure_ascii=False)[:200]}")
+            print(f"Reply: {json.dumps(data, ensure_ascii=False)[:200]}")
 
-    # ─────────── 7) حالة القناة ───────────
+    # ─────────── 7) channel status ───────────
     def cmd_channel(self):
         if not self.ws:
-            print("لا قناة.")
+            print("No channel.")
             return
         print(f"""
-{C.BOLD}— حالة القناة —{C.RESET}
- متصل: {'نعم' if self.ws.connected.is_set() else 'لا'}
- مصادَق: {'نعم' if self.ws.authenticated.is_set() else 'لا'}
- رسائل مستلمة: {self.ws.messages_in}
- آخر pong: {'—' if not self.ws.last_pong else f'قبل {time.time() - self.ws.last_pong:.0f}s'}
- فرق ساعة السيرفر: {self.ws.server_offset_ms:+.0f}ms
- مواضيع مشترك بها: {self.ws._subscribed_topics}
- صيغ مكتشفة: {json.dumps(self.probe.profile, ensure_ascii=False)}
- سجل الحركة: {TRAFFIC_LOG}""")
-        if confirm("عرض آخر 10 رسائل من السجل؟", default_yes=True):
+{C.BOLD}— Channel status —{C.RESET}
+ Connected: {'yes' if self.ws.connected.is_set() else 'no'}
+ Authenticated: {'yes' if self.ws.authenticated.is_set() else 'no'}
+ Messages received: {self.ws.messages_in}
+ Last pong: {'—' if not self.ws.last_pong else f'{time.time() - self.ws.last_pong:.0f}s ago'}
+ Server clock offset: {self.ws.server_offset_ms:+.0f}ms
+ Subscribed topics: {self.ws._subscribed_topics}
+ Discovered formats: {json.dumps(self.probe.profile, ensure_ascii=False)}
+ Traffic log: {TRAFFIC_LOG}""")
+        if confirm("Show the last 10 messages from the log?", default_yes=True):
             if os.path.exists(TRAFFIC_LOG):
                 with open(TRAFFIC_LOG, encoding="utf-8") as f:
                     lines = f.readlines()
                 for line in lines[-10:]:
                     print("  " + line.strip()[:260])
             else:
-                print(f"{C.DIM}السجل فارغ.{C.RESET}")
+                print(f"{C.DIM}The log is empty.{C.RESET}")
 
     def cmd_relogin(self):
-        """إعادة تسجيل الدخول عند انتهاء الجلسة — يغلق القناة ويعيد كامل المسار."""
-        print(f"\n{C.CYAN}— إعادة تسجيل الدخول —{C.RESET}")
+        """Log in again after a session expiry — closes the channel and repeats the
+        full flow."""
+        print(f"\n{C.CYAN}— Log in again —{C.RESET}")
         if self.ws:
             self.ws.close()
         time.sleep(0.5)
         if self.do_login():
-            print(f"{C.GREEN}✓ جلسة جديدة موثّقة — تابع العمل.{C.RESET}")
+            print(f"{C.GREEN}✓ New session authenticated — continue working.{C.RESET}")
         else:
-            self._status_line = "تعذّر إعادة الدخول — جرّب L مجدداً"
+            self._status_line = "re-login failed — try L again"
 
     def cmd_exit(self):
         self._running = False
-        print(f"{C.DIM}إغلاق القناة…{C.RESET}")
+        print(f"{C.DIM}Closing the channel…{C.RESET}")
         if self.ws:
             self.ws.close()
-        print(f"{C.CYAN}إلى اللقاء 👋{C.RESET}")
+        print(f"{C.CYAN}Goodbye 👋{C.RESET}")
 
 
-# ════════════════════════ نقطة الدخول ════════════════════════
+# ════════════════════════ entry point ════════════════════════
 def main() -> int:
     signal.signal(signal.SIGINT, signal.default_int_handler)
     app = TradoWixApp()
     app.banner()
     try:
         if not app.do_login():
-            print(f"\n{C.RED}تعذّر تسجيل الدخول — أعد المحاولة بحساب صالح.{C.RESET}")
-            print(f"{C.DIM}تذكير: التسجيل لأول مرة يتطلب متصفحاً حقيقياً (تحدي Cloudflare)،"
-                  f" ثم استخدم بريدك وكلمة سرك هنا.{C.RESET}")
+            print(f"\n{C.RED}Login failed — try again with a valid account.{C.RESET}")
+            print(f"{C.DIM}Reminder: first-time registration requires a real browser (Cloudflare"
+                  f" challenge), then use your email and password here.{C.RESET}")
             return 1
         app.main_menu()
     except (KeyboardInterrupt, EOFError):
-        print(f"\n{C.YELLOW}خروج مبكر.{C.RESET}")
+        print(f"\n{C.YELLOW}Early exit.{C.RESET}")
         if app.ws:
             app.ws.close()
     return 0
